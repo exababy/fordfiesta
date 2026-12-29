@@ -50,6 +50,8 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         c.startsWith("ATPB") -> { special = 500 / c.takeLast(2).toInt(16); "OK" }
         c == "ATSP6" -> { speed = 500; "OK" }
         c == "ATSPB" -> { speed = special; "OK" }
+        c == "ATTPB" -> { speed = special; "OK" }
+        c == "ATDP" -> "USER1 (CAN 11/$speed)"
         c.startsWith("AT") -> "OK"
         c.length % 2 == 1 -> answer(c.dropLast(1)) // sondaki "tek cevap bekle" basamağı
         // Gerçek araçta görüldüğü gibi: BCM yalnızca MS hattında.

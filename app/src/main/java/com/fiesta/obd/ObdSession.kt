@@ -47,6 +47,8 @@ class ObdSession(
 
     private val worker = Executors.newSingleThreadExecutor()
     private val scanResume = File(dir, "tarama-devam.txt")
+    /** OBD cihazının hafızasına yazmadan önceki değerler. */
+    private val backupFile = File(dir, "obd-hafiza.txt")
     private val findResume = File(dir, "cikis-devam.txt")
     @Volatile private var closing = false
     @Volatile private var generation = 0 // eski oturumun geç bildirimi yenisini kapatmasın
@@ -83,7 +85,7 @@ class ObdSession(
         worker.execute {
             guarded {
                 transport = t
-                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.5, ${t.name}")
+                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.6, ${t.name}")
                 val e = Elm327(t, log::add)
                 val version = e.connect { closing }
                 elm = e
@@ -116,43 +118,88 @@ class ObdSession(
     }
 
     /**
-     * Kullanıcı anahtarı çevirirken hattı izler; anahtar HS'den ayrılınca BCM'ye her ayarla sorar.
-     * HS trafiği görüldüğü sürece 125 kbit/s ile hiçbir şey gönderilmez.
+     * İki aşama. 1) Anahtar HS'deyken her ayar yalnızca dinlenerek sınanır: 125 kbit/s'de hâlâ HS
+     * mesajları duyuluyorsa cihaz o ayarı uygulamıyordur. 2) Kullanıcı anahtarı çevirince kalan
+     * ayarlarla BCM'ye sorulur. HS trafiği duyulduğu sürece 125 kbit/s ile hiçbir şey gönderilmez.
      */
     private fun enterMs(e: Elm327) {
-        live("Hazırlanıyor. Anahtar şimdilik HS'de kalsın…")
-        // Doğru çalıştığını bildiğimiz hatta cihazın dinleme ve hız ayarını ölç.
+        live("1/2 Hız ayarları sınanıyor. Anahtar HS'de KALSIN…")
         fun measure(protocol: List<String>): Elm327.Traffic { e.reset(); return e.listen(protocol, listenMs) }
-        val normal = measure(Elm327.HS_PROTOCOL).count
-        val lines = mutableListOf("HS ölçümü: normal $normal")
-        if (normal > 0) lines[0] += ", özel 500: ${measure(listOf("ATPB8101", "ATSPB")).count}, özel 125: ${measure(MsSetup.DIRECT.protocol).count}"
 
+        val lines = mutableListOf<String>()
+        val normal = measure(Elm327.HS_PROTOCOL)
+        lines += "HS: ${normal.count} mesaj"
+        val good = mutableListOf<MsSetup>()
+        fun check(setup: MsSetup) {
+            if (stopping()) return
+            live("1/2 Hız ayarı ${setup.title} sınanıyor. Anahtar HS'de KALSIN…")
+            val t = measure(setup.protocol)
+            val same = t.ids.intersect(normal.ids).size
+            val verdict = if (t.count == 0) "sessiz, uygun" else if (same > 0) "HS duyuluyor, işlemiyor" else "tanınmayan ${t.ids.take(3)}"
+            if (same == 0) good += setup
+            lines += "${setup.title}: ${t.count}, $verdict [${t.replies}]"
+        }
+
+        val before = e.readStored()
+        log.add("Cihaz hafızası: $before")
+        val wanted = MsSetup.WANTED.filterKeys { it in before }
+        val canStore = "2C" in before && "2D" in before // okunamayan hafızaya yazma: geri koyamayız
+        val alreadyStored = canStore && before == wanted
+        fun store() {
+            if (before == wanted || backupFile.exists()) return e.writeStored(wanted)
+            backupFile.writeText(before.entries.joinToString("\n") { "${it.key}=${it.value}" })
+            e.writeStored(wanted)
+        }
+        fun restore() {
+            if (!backupFile.exists()) return
+            e.writeStored(backupFile.readLines().associate { it.substringBefore('=') to it.substringAfter('=') })
+            backupFile.delete()
+        }
+
+        if (normal.count > 0) MsSetup.entries.filter { !it.stored }.forEach(::check)
+        else good += MsSetup.entries.filter { !it.stored }
+        // Hafızaya yalnızca doğrudan yolların hiçbiri işlemiyorsa yazılır.
+        if (good.isEmpty() && canStore && !stopping()) {
+            store()
+            MsSetup.entries.filter { it.stored }.forEach(::check)
+        } else if (!canStore) lines += "Hafıza: desteklenmiyor"
+
+        fun finish(title: String, advice: String) {
+            e.reset()
+            e.use(Network.HS)
+            network = Network.HS
+            (transport as? DemoTransport)?.switchOnMs = false
+            report(title, "$advice\n\n" + lines.joinToString("\n"))
+        }
+        if (stopping()) { restore(); return finish("Durduruldu", "HS ağındasın, cihazın anahtarı da HS'de olsun.") }
+        if (good.isEmpty()) {
+            val accepted = canStore && e.readStored() == wanted
+            if (accepted && !alreadyStored) return finish(
+                "Cihazı söküp tak",
+                "Hız ayarı OBD cihazının hafızasına yazıldı ama henüz işlemiyor. OBD ucunu araçtan, USB'yi telefondan çıkar, 10 saniye bekle, geri tak ve MS'ye geçişi baştan yap.",
+            )
+            restore()
+            return finish("Cihaz MS hızına geçmiyor", "OBD cihazı denenen hız ayarlarının hiçbirini uygulamadı. Anahtar HS'de kalsın, bu ekranı gönder.")
+        }
+
+        (transport as? DemoTransport)?.switchOnMs = true
+        live("2/2 ŞİMDİ cihazın anahtarını MS'ye al ve bekle…")
         fun switchOnHs(): Boolean {
-            if (normal > 0) return measure(Elm327.HS_PROTOCOL).count > 0
+            if (normal.count > 0) return measure(Elm327.HS_PROTOCOL).count > 0
             e.reset()
             e.use(Network.HS)
             e.select(Modules.PCM)
             return e.request(0x01, Metric.SPEED.pid) is Reply.Data
         }
-
-        (transport as? DemoTransport)?.switchOnMs = true
-        live("ŞİMDİ cihazın anahtarını MS'ye al ve bekle…")
-        val stored = e.readStored()
-        log.add("Cihaz hafızası: $stored")
-        val wanted = Elm327.Stored("81", true, "04", true)
-        var wrote = false
         val results = linkedMapOf<MsSetup, String>()
         var hsSeen = false
         var alive = false
         val end = System.nanoTime() + msSearchMs * 1_000_000
         search@ while (System.nanoTime() < end && !stopping() && !alive) {
-            for (setup in MsSetup.entries) {
+            for (setup in good) {
                 if (stopping()) break@search
                 hsSeen = switchOnHs()
-                if (hsSeen) { live("Anahtar hâlâ HS'de görünüyor. MS'ye sonuna kadar it…"); break }
-                // Okunamayan hafızaya yazma: eski hâline döndüremeyiz.
-                if (setup == MsSetup.STORED && stored == null) { results[setup] = "cihaz desteklemiyor"; continue }
-                if (setup == MsSetup.STORED && !wrote && stored != wanted) { e.writeStored(wanted); wrote = true }
+                if (hsSeen) { live("2/2 Anahtar hâlâ HS'de görünüyor. MS'ye sonuna kadar it…"); break }
                 e.reset()
                 val heard = e.listen(setup.protocol, listenMs)
                 e.msSetup = setup
@@ -160,37 +207,30 @@ class ObdSession(
                 e.select(Modules.BCM)
                 var r: Reply = Reply.Failure("")
                 for (i in 1..3) { r = e.request(0x22, 0xF1, 0x11); if (r !is Reply.Failure) break }
-                val answer = (r as? Reply.Failure)?.reason ?: "BCM CEVAP VERDİ"
-                results[setup] = "${heard.count} mesaj, $answer"
-                live("Anahtar MS'de. Deneniyor: ${setup.title}: ${results[setup]}")
+                results[setup] = "${heard.count} mesaj, " + ((r as? Reply.Failure)?.reason ?: "BCM CEVAP VERDİ")
+                live("2/2 Anahtar MS'de. Ayar ${setup.title}: ${results[setup]}")
                 if (r !is Reply.Failure) {
                     network = Network.MS
-                    report("MS hattı hazır", "BCM bulundu. Şimdi Işıklar > Işıkları bul.\n\n" + summary(lines, results))
+                    lines += "MS ${setup.title}: ${results[setup]}"
+                    report("MS hattı hazır", "BCM bulundu. Şimdi Işıklar > Işıkları bul.\n\n" + lines.joinToString("\n"))
                     return
                 }
                 // NO DATA: mesajı hatta biri aldı, yani hat çalışıyor ama bu adreste kimse yok.
                 if (heard.count > 0 && r == Reply.Failure("NO DATA")) { alive = true; break }
             }
         }
-
+        lines += results.map { (s, r) -> "MS ${s.title}: $r" }
         if (alive) {
             network = Network.MS
-            report("MS hattı canlı", "MS hattı çalışıyor ama BCM bilinen adreste değil. BCM tarama > Hızlı tarama'yı çalıştır, bütün adresleri arasın.\n\n" + summary(lines, results))
+            report("MS hattı canlı", "MS hattı çalışıyor ama BCM bilinen adreste değil. BCM tarama > Hızlı tarama'yı çalıştır, bütün adresleri arasın.\n\n" + lines.joinToString("\n"))
             return
         }
-        if (wrote) e.writeStored(stored!!) // işe yaramadı: cihazı bulduğumuz gibi bırak
-        e.reset()
-        e.use(Network.HS)
-        network = Network.HS
-        (transport as? DemoTransport)?.switchOnMs = false
-        report(
-            when { stopping() -> "Durduruldu"; hsSeen -> "Anahtar HS'de kaldı"; else -> "MS'de cevap yok" },
-            "Uygulama HS ağına döndü, cihazın anahtarını da HS'ye al.\n\n" + summary(lines, results),
+        restore() // işe yaramadı: cihazı bulduğumuz gibi bırak
+        finish(
+            if (stopping()) "Durduruldu" else if (hsSeen) "Anahtar HS'de kaldı" else "MS'de cevap yok",
+            "Uygulama HS ağına döndü, cihazın anahtarını da HS'ye al.",
         )
     }
-
-    private fun summary(lines: List<String>, results: Map<MsSetup, String>) =
-        (lines + results.map { (s, r) -> "${s.title}: $r" }).joinToString("\n")
 
     private fun live(text: String) {
         log.add(text)

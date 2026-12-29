@@ -224,8 +224,12 @@ class CoreTest {
         override val baudRates = listOf(38400)
         val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
         @Volatile var onMs = false
-        val memory = mutableMapOf("2C" to "E0", "2D" to "04")
-        val on = mutableMapOf("2C" to false, "2D" to false)
+        val memory = mutableMapOf("2A" to "38", "2C" to "E0", "2D" to "04", "2E" to "80", "2F" to "0A")
+        val on = memory.mapValues { false }.toMutableMap()
+        /** Hafıza ATZ ile değil, yalnızca sökülüp takılınca işler. */
+        var needsReplug = false
+        var ignoreC = false
+        fun replug() { active = memory.filterKeys { on[it] == true } }
         private var active = mapOf<String, String>()
         private var special = 500
         private var speed = 500
@@ -243,18 +247,19 @@ class CoreTest {
             out += reply(c) + "\r\r>"
         }
         private fun reply(c: String): String {
-            Regex("ATPP(2C|2D)(SV(..)|ON|OFF)").matchEntire(c)?.let { m ->
+            Regex("ATPP(2[A-F])(SV(..)|ON|OFF)").matchEntire(c)?.let { m ->
                 val n = m.groupValues[1]
                 if (m.groupValues[3].isNotEmpty()) memory[n] = m.groupValues[3] else on[n] = c.endsWith("ON")
                 return "OK"
             }
             return when {
                 c == "ATI" -> "ELM327 v1.5"
-                c == "ATZ" -> { active = memory.filterKeys { on[it] == true }; special = if (active["2D"] == "04" && active["2C"] == "81") 125 else 500; "ELM327 v1.5" }
+                c == "ATZ" -> { if (!needsReplug) replug(); special = if (active["2D"] == "04" && active["2C"] == "81") 125 else 500; "ELM327 v1.5" }
                 c == "ATPPS" -> memory.keys.joinToString("  ") { "$it:${memory[it]} ${if (on[it] == true) "N" else "F"}" }
                 c.startsWith("ATPB") -> { if (honest) special = 500 / c.takeLast(2).toInt(16); "OK" }
                 c == "ATSP6" -> { speed = 500; "OK" }
-                c == "ATSPB" -> { speed = special; "OK" }
+                c == "ATSPB" || c == "ATTPB" -> { speed = special; "OK" }
+                c == "ATSPC" -> { speed = if (ignoreC) 500 else 50; "OK" }
                 c.startsWith("ATSH") -> { header = c.drop(4); "OK" }
                 c.startsWith("AT") || c.isEmpty() -> "OK"
                 speed == 125 && !onMs -> { disturbed++; "CAN ERROR" }
@@ -265,11 +270,11 @@ class CoreTest {
         }
     }
 
-    private fun enterMs(c: Clone): Pair<String, Network> {
+    private fun enterMs(c: Clone, dir: File = tmp.newFolder()): Pair<String, Network> {
         val r = object : Recorder() {
-            override fun onNetworkLive(text: String) { if (text.startsWith("ŞİMDİ") && c.flips) c.onMs = true }
+            override fun onNetworkLive(text: String) { if ("ŞİMDİ" in text && c.flips) c.onMs = true }
         }
-        val s = ObdSession(tmp.newFolder(), { synchronized(r) { it.run() } }, 30, 2_500).apply { listener = r }
+        val s = ObdSession(dir, { synchronized(r) { it.run() } }, 30, 2_500).apply { listener = r }
         s.connect(c, false)
         until("hazır") { s.state == ObdSession.State.ON }
         s.switchNetwork(Network.MS)
@@ -291,7 +296,7 @@ class CoreTest {
     @Test fun `hiz ayarini uygulamayan kopyada hafiza yolu calisir`() {
         val c = Clone(honest = false)
         val (text, net) = enterMs(c)
-        assertTrue(text, text.startsWith("MS hattı hazır") && "hafızadan: " in text)
+        assertTrue(text, text.startsWith("MS hattı hazır") && "A: " in text && "işlemiyor" in text && "MS F: " in text)
         assertEquals(Network.MS, net)
     }
 
@@ -302,13 +307,33 @@ class CoreTest {
     }
 
     @Test fun `basarisiz olursa cihaz hafizasi eski haline doner`() {
-        val c = Clone(honest = true, wired = false)
+        val c = Clone(honest = false, wired = false)
+        val memory = c.memory.toMap()
         val (text, net) = enterMs(c)
         assertTrue(text, text.startsWith("MS'de cevap yok") && "CAN ERROR" in text)
         assertEquals(Network.HS, net)
         assertTrue(c.sent.contains("ATPP2CSV81"))
-        assertEquals(mapOf("2C" to "E0", "2D" to "04"), c.memory)
-        assertEquals(mapOf("2C" to false, "2D" to false), c.on)
+        assertEquals(memory, c.memory)
+        assertTrue(c.on.values.none { it })
+    }
+
+    @Test fun `hafiza sokup takinca isleyen kopya ikinci denemede acilir`() {
+        val c = Clone(honest = false).apply { needsReplug = true; ignoreC = true }
+        val dir = tmp.newFolder()
+        val memory = c.memory.toMap()
+        val (first, net) = enterMs(c, dir)
+        assertTrue(first, first.startsWith("Cihazı söküp tak"))
+        assertEquals(Network.HS, net)
+        c.replug()
+        assertTrue(enterMs(c, dir).first.startsWith("MS hattı hazır"))
+
+        // Söküp takmak da işe yaramazsa ilk değerler geri gelir.
+        val stuck = Clone(honest = false).apply { needsReplug = true; ignoreC = true }
+        val dir2 = tmp.newFolder()
+        enterMs(stuck, dir2)
+        assertTrue(enterMs(stuck, dir2).first.startsWith("Cihaz MS hızına geçmiyor"))
+        assertEquals(memory, stuck.memory)
+        assertTrue(stuck.on.values.none { it })
     }
 
     @Test fun `cikis kontrolu yalnizca bcm icin`() {
@@ -369,7 +394,7 @@ class CoreTest {
     @Test fun `isik ac kapat, sov ve kapanista birakma`() {
         val spy = Spy()
         val r = object : Recorder() {
-            override fun onNetworkLive(text: String) { if (text.startsWith("ŞİMDİ")) spy.demo.switchOnMs = true }
+            override fun onNetworkLive(text: String) { if ("ŞİMDİ" in text) spy.demo.switchOnMs = true }
         }
         val s = ObdSession(tmp.root, { synchronized(r) { it.run() } }, 50, 3_000).apply { listener = r }
         s.connect(spy, true)

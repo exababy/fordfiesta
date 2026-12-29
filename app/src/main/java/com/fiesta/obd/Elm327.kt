@@ -16,13 +16,25 @@ sealed class Reply {
 /** Bir modülün teşhis adresi. Ford'da cevap adresi istek adresi + 8'dir. */
 data class Module(val name: String, val address: Int)
 
-/** 125 kbit/s'yi ayarlamanın yolları. Kopya cihazlar bazılarına OK deyip uygulamayabiliyor. */
-enum class MsSetup(val title: String, val protocol: List<String>) {
-    /** 11 bit, ISO 15765 biçimi, 500/4 = 125 kbit/s */
-    DIRECT("doğrudan", listOf("ATPB8104", "ATSPB")),
-    VARIABLE("doğrudan, değişken boy", listOf("ATPBC104", "ATSPB")),
-    /** Aynı ayar cihazın hafızasından okunur; önce [Elm327.writeStored] gerekir. */
-    STORED("hafızadan", listOf("ATSPB")),
+/**
+ * 125 kbit/s'yi ayarlamanın yolları. Kopya cihazlar bazılarına OK deyip uygulamıyor; hangisinin
+ * işlediği HS hattında dinlenerek ölçülür. 81: 11 bit, ISO 15765 biçimi; 04: 500/4 = 125 kbit/s.
+ */
+enum class MsSetup(val title: String, val protocol: List<String>, val stored: Boolean = false) {
+    DIRECT("A", listOf("ATPB8104", "ATSPB")),
+    SWAPPED("B", listOf("ATSPB", "ATPB8104", "ATPC")),
+    AGAIN("C", listOf("ATSPB", "ATPB8104", "ATSPB")),
+    TRIED("D", listOf("ATPB8104", "ATTPB")),
+    VARIABLE("E", listOf("ATPBC104", "ATSPB")),
+    // Ayar cihazın hafızasından okunur; önce Elm327.writeStored(WANTED) gerekir.
+    STORED("F", listOf("ATSPB"), true),
+    STORED_TRIED("G", listOf("ATTPB"), true),
+    STORED_C("H", listOf("ATSPC"), true);
+
+    companion object {
+        /** ELMConfig/FF2 rehberlerindeki 2A, 2C, 2D değerleri; 2E/2F aynısının protokol C'si. */
+        val WANTED = mapOf("2A" to "38 N", "2C" to "81 N", "2D" to "04 N", "2E" to "81 N", "2F" to "04 N")
+    }
 }
 
 /**
@@ -94,7 +106,7 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
     }
 
     /** Hatta kendiliğinden akan mesajlar. */
-    data class Traffic(val count: Int, val ids: Set<String>, val problem: String?)
+    data class Traffic(val count: Int, val ids: Set<String>, val problem: String?, val replies: String)
 
     /** Cihazı baştan başlatır; CAN hatasından sonra takılı kalan kopyaları da toparlar. */
     fun reset() {
@@ -110,7 +122,8 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
      */
     fun listen(protocol: List<String>, forMs: Long): Traffic {
         target = null
-        for (c in listOf("ATH1", "ATCAF0") + protocol) at(c)
+        for (c in listOf("ATH1", "ATCAF0")) at(c)
+        val replies = (protocol + "ATDP").joinToString(" ") { lines(at(it)).lastOrNull() ?: "-" }
         val text = StringBuilder()
         val end = System.nanoTime() + forMs * 1_000_000
         while (System.nanoTime() < end) {
@@ -123,29 +136,26 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         }
         val all = lines(text.toString().replace(">", ""))
         val frames = all.map { it.replace(" ", "") }.filter { it.length >= 5 && HEX.matches(it) }
-        val traffic = Traffic(frames.size, frames.map { it.take(3) }.toSortedSet(), all.firstOrNull { "ERROR" in it || "FULL" in it || "UNABLE" in it })
-        log("DİNLEME ${protocol.joinToString("+")}: ${frames.size} mesaj, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
+        val traffic = Traffic(frames.size, frames.map { it.take(3) }.toSortedSet(), all.firstOrNull { "ERROR" in it || "FULL" in it || "UNABLE" in it }, replies)
+        log("DİNLEME ${protocol.joinToString("+")}: ${frames.size} mesaj, cevap: $replies, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
         for (c in listOf("ATH0", "ATCAF1")) at(c)
         return traffic
     }
 
-    /** Protokol B ayarları cihazın hafızasında saklanır: 2C biçim, 2D hız. Değer ve açık/kapalı. */
-    data class Stored(val format: String, val formatOn: Boolean, val speed: String, val speedOn: Boolean)
-
-    fun readStored(): Stored? {
-        val all = at("ATPPS")
-        fun find(n: String) = Regex("$n:\\s*([0-9A-F]{2})\\s*([NF])").find(all)?.destructured
-        val (f, fOn) = find("2C") ?: return null
-        val (s, sOn) = find("2D") ?: return null
-        return Stored(f, fOn == "N", s, sOn == "N")
+    /** Cihazın kendi hafızasındaki CAN ayarları: numara -> "değer N/F" (N açık, F kapalı). */
+    fun readStored(): Map<String, String> {
+        val all = at("ATPPS", 4000)
+        return MsSetup.WANTED.keys.mapNotNull { n ->
+            Regex("$n:\\s*([0-9A-F]{2})\\s*([NF])").find(all)?.destructured?.let { (v, on) -> n to "$v $on" }
+        }.toMap()
     }
 
     /** OBD cihazının (aracın değil) hafızasına yazar; [reset] sonrasında geçerli olur. */
-    fun writeStored(s: Stored) {
-        at("ATPP2CSV${s.format}")
-        at(if (s.formatOn) "ATPP2CON" else "ATPP2COFF")
-        at("ATPP2DSV${s.speed}")
-        at(if (s.speedOn) "ATPP2DON" else "ATPP2DOFF")
+    fun writeStored(values: Map<String, String>) {
+        for ((n, v) in values) {
+            at("ATPP${n}SV${v.take(2)}")
+            at("ATPP$n" + if (v.endsWith("N")) "ON" else "OFF")
+        }
     }
 
     /** MS hattı için kullanılacak ayar; [ObdSession] çalışanı bulup buraya yazar. */
@@ -214,7 +224,7 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         return (if (raw == null) Reply.Failure("Zaman aşımı") else parse(raw, bytes[0])).also { lastFailed = it is Reply.Failure }
     }
 
-    private fun at(command: String): String = exchange(command, 1500).orEmpty()
+    private fun at(command: String, timeoutMs: Long = 1500): String = exchange(command, timeoutMs).orEmpty()
 
     /** Komutu gönderir, '>' gelene kadar okur. Süre dolarsa null döner. */
     private fun exchange(command: String, timeoutMs: Long): String? {
