@@ -89,6 +89,7 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
             "0110" -> "4110%04X".format((3200 + 1500 * wave(12.0)).toInt())
             "03" -> "430204010380"
             "07" -> "4700"
+            "1902FF" -> "5902FF0380002D"
             "04" -> "44"
             else -> "7F${c.take(2)}31"
         }

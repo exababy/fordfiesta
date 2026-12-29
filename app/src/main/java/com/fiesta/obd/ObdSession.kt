@@ -85,7 +85,7 @@ class ObdSession(
         worker.execute {
             guarded {
                 transport = t
-                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.6, ${t.name}")
+                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.7, ${t.name}")
                 val e = Elm327(t, log::add)
                 val version = e.connect { closing }
                 elm = e
@@ -285,11 +285,13 @@ class ObdSession(
         if (modules.isEmpty()) return "Hiçbir modül cevap vermedi. Kontak açık mı, anahtar ${network.title} konumunda mı?"
         return modules.joinToString("\n\n") { m ->
             e.select(m)
-            val requests = if (m == Modules.PCM) listOf("" to intArrayOf(0x03), " (bekleyen)" to intArrayOf(0x07))
-            else listOf("" to intArrayOf(0x19, 0x02, 0xFF))
+            val ford = intArrayOf(0x19, 0x02, 0xFF)
+            // Motor beyni bazı kodları (örn. P0380) yalnızca Ford'a özel sorguda bildiriyor.
+            val requests = if (m == Modules.PCM) listOf("" to intArrayOf(0x03), " (bekleyen)" to intArrayOf(0x07), " (Ford)" to ford)
+            else listOf("" to ford)
             requests.joinToString("\n\n") { (suffix, request) ->
                 m.name + suffix + "\n" + when (val r = e.request(*request)) {
-                    is Reply.Data -> r.messages.flatMap(if (m == Modules.PCM) Dtc::parse else Dtc::parseUds).distinct()
+                    is Reply.Data -> r.messages.flatMap(if (request === ford) Dtc::parseUds else Dtc::parse).distinct()
                         .joinToString("\n") { "•  $it   ${Dtc.describe(it.take(5))}" }.ifEmpty { "•  Kod yok" }
                     is Reply.Negative -> "•  İsteği reddetti (%02X)".format(r.code)
                     is Reply.Failure -> "•  Okunamadı: ${r.reason}"

@@ -75,6 +75,8 @@ object Dtc {
         "U0121" to "ABS modülüyle iletişim kaybı",
         "U0140" to "Gövde modülüyle (BCM) iletişim kaybı",
         "U0155" to "Gösterge paneliyle iletişim kaybı",
+        "B10D5" to "Anahtar tanıma (PATS) anteni",
+        "U0164" to "Klima (HVAC) modülüyle iletişim kaybı",
         "U0257" to "Ön ekran/kumanda modülüyle iletişim kaybı (orijinal ekran söküldüyse beklenir)",
         "U0401" to "Motor beyninden geçersiz veri alınmış",
     )

@@ -181,6 +181,7 @@ class CoreTest {
             until("hazır") { s.state == ObdSession.State.ON }
             s.readCodes()
             until("kodlar") { "P0401" in r.codes }
+            assertTrue(r.codes, "P0380" in r.codes.substringAfter("(Ford)").substringBefore("\n\n"))
             until("hazır") { s.state == ObdSession.State.ON }
             s.switchNetwork(Network.MS)
             until("MS") { s.network == Network.MS && s.state == ObdSession.State.ON }
