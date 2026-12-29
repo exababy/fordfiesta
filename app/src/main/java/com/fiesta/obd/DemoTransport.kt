@@ -8,12 +8,14 @@ import kotlin.math.sin
  * [delayMs] gerçek cihazın cevap süresini taklit eder.
  */
 class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) : Transport {
+    var engineOn = true
     override val name = "Demo"
     override val baudRates = listOf(38400)
 
     private val started = System.nanoTime()
     private var header = 0x7DF
     private var pending = ""
+    private var network = Network.HS
 
     override fun open() = Unit
     override fun setBaud(baud: Int) = Unit
@@ -33,18 +35,27 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         c == "ATI" -> "ELM327 v1.5"
         c == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.1 + 0.2 * wave(9.0))
         c.startsWith("ATSH") -> { header = c.drop(4).toInt(16); "OK" }
+        c == "ATSP6" -> { network = Network.HS; "OK" }
+        c == "ATSPB" -> { network = Network.MS; "OK" }
         c.startsWith("AT") -> "OK"
-        header == 0x7E0 -> engine(c)
-        header == 0x726 -> body(c)
-        header == 0x720 || header == 0x760 -> "7F${c.take(2)}31"
+        c.length % 2 == 1 -> answer(c.dropLast(1)) // sondaki "tek cevap bekle" basamağı
+        // Gerçek araçta görüldüğü gibi: BCM yalnızca MS hattında.
+        network == Network.HS && header == 0x7E0 -> engine(c)
+        network == Network.MS && header == 0x726 -> body(c)
+        network == Network.HS && header in setOf(0x720, 0x730, 0x760) -> "7F${c.take(2)}31"
         else -> "NO DATA"
     }
 
     private fun engine(c: String): String {
-        val rpm = (if (moving) 1900 + 1000 * wave(12.0) else 820.0).toInt() * 4
+        val rpm = (if (!engineOn) 0.0 else if (moving) 1900 + 1000 * wave(12.0) else 820.0).toInt() * 4
         val speed = if (moving) (60 + 40 * wave(12.0)).toInt() else 0
         return when (c) {
-            "0100" -> "4100" + "%08X".format(bitmap(0x04, 0x05, 0x0B, 0x0C, 0x0D, 0x0F, 0x10))
+            "0100" -> "4100983B0017" // gerçek araçtan alınan destek listesi
+            "0120" -> "412020000001"
+            "0140" -> "414004000000"
+            "0123" -> "4123%04X".format((3200 + 900 * wave(12.0)).toInt())
+            "0146" -> "4146%02X".format(40 + 10)
+            "011F" -> "411F0258"
             "010C" -> "410C%04X".format(rpm)
             "010D" -> "410D%02X".format(speed)
             "0105" -> "4105%02X".format(40 + 88)
@@ -54,11 +65,23 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
             "0110" -> "4110%04X".format((3200 + 1500 * wave(12.0)).toInt())
             "03" -> "430204010380"
             "07" -> "4700"
+            "04" -> "44"
             else -> "7F${c.take(2)}31"
         }
     }
 
-    private fun body(c: String): String = when (c) {
+    private fun body(c: String): String {
+        if (c.startsWith("2F") && c.length >= 8) {
+            if (c.substring(2, 6).toInt(16) !in OUTPUTS) return "7F2F31"
+            return "6F" + c.drop(2).take(6) + "00"
+        }
+        return identity(c)
+    }
+
+    private fun identity(c: String): String = when (c) {
+        "1003" -> "500300320" + "1F4"
+        "1001" -> "500100320" + "1F4"
+        "3E00" -> "7E00"
         "22F111" -> long("62F111" + "DEMO-14B321-XX".toByteArray().joinToString("") { "%02X".format(it) })
         "22F188" -> long("62F188" + "DEMO-14C184-XX".toByteArray().joinToString("") { "%02X".format(it) })
         "22DE00" -> "62DE0012345678"
@@ -74,5 +97,8 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
     }
 
     private fun wave(periodSeconds: Double) = sin((System.nanoTime() - started) / 1e9 * 2 * PI / periodSeconds)
-    private fun bitmap(vararg pids: Int) = pids.fold(0) { acc, p -> acc or (1 shl (32 - p)) }
+
+    private companion object {
+        val OUTPUTS = setOf(0x4010, 0x4011, 0x4020, 0x4021, 0x4030, 0x4050)
+    }
 }

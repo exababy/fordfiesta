@@ -5,6 +5,8 @@ class BcmScanner(
     private val elm: Elm327,
     private val log: (String) -> Unit,
     private val cancelled: () -> Boolean,
+    /** Taramayı durduracak bir sebep (ör. araç hareketli) varsa açıklaması. */
+    private val stopReason: () -> String?,
     private val progress: (Progress) -> Unit,
 ) {
     data class Progress(val done: Int, val total: Int, val found: Int, val text: String?, val etaSeconds: Long?)
@@ -23,6 +25,10 @@ class BcmScanner(
             say("${m.name}: ${if (present) "VAR" else "cevap yok"}")
         }
         elm.select(Modules.BCM)
+        if (elm.request(0x22, 0xF1, 0x11) is Reply.Failure) {
+            searchAddresses()
+            throw Stopped("BCM bu hatta yok. Üstteki \"Ağ\" düğmesiyle diğer hatta geçip yeniden tara.")
+        }
         when (val r = elm.request(0x19, 0x02, 0xFF)) {
             is Reply.Data -> r.messages.flatMap(Dtc::parseUds).let { codes ->
                 say("BCM arıza kodları: ${codes.ifEmpty { listOf("yok") }.joinToString()}")
@@ -74,12 +80,22 @@ class BcmScanner(
 
     private fun read(did: Int) = elm.request(0x22, did shr 8, did and 0xFF)
 
-    private fun checkParked() {
-        elm.select(Modules.PCM)
-        val r = elm.request(0x01, Metric.SPEED.pid)
-        val speed = (r as? Reply.Data)?.messages?.firstNotNullOfOrNull(Metric.SPEED::parse)
-        if (speed == null) log("Hız okunamadı: $r")
-        else if (speed > 0) throw Stopped("Araç hareket ediyor. Tarama yalnızca park hâlinde yapılır.")
+    private fun checkParked() { stopReason()?.let { throw Stopped(it) } }
+
+    /** BCM bilinen adreste değilse hattaki bütün teşhis adreslerine kim olduklarını sorar. */
+    private fun searchAddresses() {
+        val addresses = (0x700..0x7F7).filter { it and 0x8 == 0 && it != AIRBAG }
+        for ((i, a) in addresses.withIndex()) {
+            if (cancelled()) throw Stopped("Durduruldu")
+            elm.select(Module("%03X".format(a), a))
+            val r = elm.request(0x22, 0xF1, 0x11)
+            if (r !is Reply.Failure) {
+                val id = (r as? Reply.Data)?.messages?.first()?.drop(3)?.map { it.u().toChar() }?.filter { it in ' '..'~' }?.joinToString("")
+                found++
+                say("Adres %03X cevap verdi %s".format(a, id.orEmpty()))
+            }
+            progress(Progress(i + 1, addresses.size, found, null, null))
+        }
     }
 
     private fun hit(did: Int, value: String) {
@@ -102,6 +118,7 @@ class BcmScanner(
 
     private companion object {
         const val VIN = 0xF190
+        const val AIRBAG = 0x737
         const val NOT_SUPPORTED = 0x31
     }
 }

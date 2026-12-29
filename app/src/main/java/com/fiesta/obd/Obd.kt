@@ -11,7 +11,18 @@ enum class Metric(
     MAP("Manifold basıncı", "kPa", 0x0B, 1, 0.0, 255.0, null, { it[0].toDouble() }),
     LOAD("Motor yükü", "%", 0x04, 1, 0.0, 100.0, null, { it[0] * 100 / 255.0 }),
     INTAKE("Emme havası", "°C", 0x0F, 1, -20.0, 100.0, null, { it[0] - 40.0 }),
-    MAF("Hava debisi", "g/s", 0x10, 2, 0.0, 150.0, null, { (it[0] * 256 + it[1]) / 100.0 });
+    MAF("Hava debisi", "g/s", 0x10, 2, 0.0, 150.0, null, { (it[0] * 256 + it[1]) / 100.0 }),
+
+    // Göstergesi olmayan ek değerler; motor destekliyorsa alt satırda görünür.
+    RUNTIME("Çalışma süresi", "dk", 0x1F, 2, 0.0, 0.0, null, { (it[0] * 256 + it[1]) / 60.0 }),
+    RAIL("Yakıt rampası", "bar", 0x23, 2, 0.0, 0.0, null, { (it[0] * 256 + it[1]) / 10.0 }),
+    FUEL("Yakıt", "%", 0x2F, 1, 0.0, 0.0, null, { it[0] * 100 / 255.0 }),
+    SINCE_CLEAR("Kod silineli", "km", 0x31, 2, 0.0, 0.0, null, { it[0] * 256.0 + it[1] }),
+    BARO("Atmosfer", "kPa", 0x33, 1, 0.0, 0.0, null, { it[0].toDouble() }),
+    AMBIENT("Dış hava", "°C", 0x46, 1, 0.0, 0.0, null, { it[0] - 40.0 }),
+    PEDAL("Gaz pedalı", "%", 0x49, 1, 0.0, 0.0, null, { it[0] * 100 / 255.0 });
+
+    val gauge get() = max > min
 
     fun parse(message: ByteArray): Double? {
         if (message.size < 2 + size || message[1].u() != pid) return null
@@ -27,9 +38,9 @@ object Dtc {
             .filter { it != 0 to 0 }
             .map { (a, b) -> code(a, b) }
 
-    /** 19 02 cevabı: 59 02 maske, ardından 3 bayt kod + 1 bayt durum. */
+    /** 19 02 cevabı: 59 02 maske, ardından 3 bayt kod + 1 bayt durum. Hiç oluşmamış kodlar atılır. */
     fun parseUds(message: ByteArray): List<String> =
-        message.drop(3).chunked(4).filter { it.size == 4 }
+        message.drop(3).chunked(4).filter { it.size == 4 && it[3].u() and 0x0D != 0 }
             .map { "%s-%02X (durum %02X)".format(code(it[0].u(), it[1].u()), it[2].u(), it[3].u()) }
 
     private fun code(a: Int, b: Int) = "%c%X%X%02X".format("PCBU"[a shr 6], (a shr 4) and 3, a and 0xF, b)
@@ -59,6 +70,8 @@ object Dtc {
         "P2263" to "Turbo basınç performansı",
     )
 }
+
+enum class Network(val title: String) { HS("HS"), MS("MS") }
 
 object Modules {
     val PCM = Module("Motor (PCM)", 0x7E0)

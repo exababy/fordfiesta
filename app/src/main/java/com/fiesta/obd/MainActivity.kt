@@ -1,5 +1,6 @@
 package com.fiesta.obd
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.PendingIntent
@@ -9,10 +10,14 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -25,6 +30,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -58,10 +64,29 @@ class MainActivity : Activity(), ObdSession.Listener {
     private lateinit var usbButton: Button
     private lateinit var demoButton: Button
     private lateinit var content: FrameLayout
-    private val gauges = Metric.entries.associateWith { m -> lazy { GaugeView(this, m) } }
+    private val gauges = Metric.entries.filter { it.gauge }.associateWith { m -> lazy { GaugeView(this, m) } }
     private val tabs = mutableListOf<Button>()
     private val pages = mutableListOf<View>()
     private lateinit var gaugePage: LinearLayout
+    private lateinit var gaugeGrid: LinearLayout
+    private lateinit var extrasText: TextView
+    private lateinit var networkButton: Button
+    private lateinit var clearButton: Button
+    private lateinit var lightStatus: TextView
+    private lateinit var findButton: Button
+    private lateinit var lightStop: Button
+    private lateinit var lightGrid: LinearLayout
+    private val showButtons = mutableListOf<Button>()
+    private val outputButtons = mutableMapOf<Int, Button>()
+    private var lit: Set<Int> = emptySet()
+    private var warnedAboutTests = false
+    private val gps = object : LocationListener {
+        override fun onLocationChanged(l: Location) { session.gpsSpeed = if (l.hasSpeed()) l.speed * 3.6 else null }
+        override fun onProviderDisabled(provider: String) { session.gpsSpeed = null }
+        override fun onProviderEnabled(provider: String) = Unit
+        @Deprecated("Eski Android sürümleri çağırır")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+    }
     private lateinit var codesText: TextView
     private lateinit var codesButton: Button
     private lateinit var scanText: TextView
@@ -104,7 +129,14 @@ class MainActivity : Activity(), ObdSession.Listener {
         connectAttached(intent)
     }
 
+    /** Uygulama ekrandan gidince ışıklar açık kalmasın. */
+    override fun onStop() {
+        if (session.state == ObdSession.State.LIGHTS) session.stopAll()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        stopGps()
         unregisterReceiver(usbReceiver)
         session.listener = null
         session.disconnect()
@@ -114,6 +146,7 @@ class MainActivity : Activity(), ObdSession.Listener {
     override fun onConfigurationChanged(config: Configuration) {
         super.onConfigurationChanged(config)
         layoutGauges(config.orientation)
+        onOutputs(session.outputs)
     }
 
     // ---- Bağlantı ----
@@ -159,6 +192,46 @@ class MainActivity : Activity(), ObdSession.Listener {
 
     private fun open(driver: UsbSerialDriver) = session.connect(UsbTransport(usb, driver), false)
 
+    // ---- Ağ ve park koruması ----
+
+    private fun changeNetwork() {
+        val target = if (session.network == Network.HS) Network.MS else Network.HS
+        if (target == Network.MS && !session.demo && !gpsAllowed()) return
+        val extra = if (target == Network.MS) "\n\nMS'de motor verisi gelmez, göstergeler boş kalır. Aracın durduğu GPS ile kontrol edilir." else ""
+        AlertDialog.Builder(this)
+            .setTitle("${target.title} ağına geç")
+            .setMessage("Araç park hâlinde olsun. OBD cihazının yanındaki anahtarı ${target.title} konumuna al, sonra \"Aldım\"a bas.$extra")
+            .setPositiveButton("Aldım") { _, _ ->
+                if (target == Network.MS) startGps() else stopGps()
+                session.switchNetwork(target)
+            }
+            .setNegativeButton("Vazgeç", null).show()
+    }
+
+    private fun gpsAllowed(): Boolean {
+        if (Build.VERSION.SDK_INT < 23 || checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) return true
+        toast("MS'de aracın durduğunu GPS ile anlıyoruz. Konum iznini ver, sonra tekrar bas.")
+        requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), 1)
+        return false
+    }
+
+    private fun startGps() {
+        if (session.demo) return
+        // GPS'i olmayan ekranlarda yalnızca kullanıcının onayına güvenilir.
+        try {
+            (getSystemService(LOCATION_SERVICE) as LocationManager).requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, gps)
+        } catch (e: SecurityException) {
+            session.log.add("GPS izni yok")
+        } catch (e: IllegalArgumentException) {
+            session.log.add("GPS yok")
+        }
+    }
+
+    private fun stopGps() {
+        (getSystemService(LOCATION_SERVICE) as LocationManager).removeUpdates(gps)
+        session.gpsSpeed = null
+    }
+
     // ---- Oturum bildirimleri ----
 
     override fun onState(state: ObdSession.State, text: String) {
@@ -176,25 +249,36 @@ class MainActivity : Activity(), ObdSession.Listener {
         demoButton.visibility = if (off) View.VISIBLE else View.GONE
         showBanner(if (!off && session.demo) DEMO_TEXT else null)
         codesButton.setOn(on)
+        clearButton.setOn(on)
+        networkButton.visibility = if (off || state == ObdSession.State.CONNECTING) View.GONE else View.VISIBLE
+        networkButton.text = "Ağ: ${session.network.title}"
+        networkButton.setOn(on)
+        findButton.setOn(on)
+        val lightsReady = on || state == ObdSession.State.LIGHTS
+        lightStop.setOn(state == ObdSession.State.LIGHTS || state == ObdSession.State.BUSY)
+        showButtons.forEach { it.setOn(lightsReady) }
+        outputButtons.values.forEach { it.setOn(lightsReady) }
         quickButton.setOn(on)
         fullButton.setOn(on)
-        stopButton.setOn(state == ObdSession.State.SCANNING)
-        if (off) gauges.values.forEach { it.value.value = null }
-        if (on && !session.demo && session.resumePoint > 0)
-            scanStatus.text = "Geniş tarama %04X numarasından devam edecek.".format(session.resumePoint)
+        stopButton.setOn(state == ObdSession.State.BUSY)
+        if (off) { gauges.values.forEach { it.value.value = null }; extrasText.visibility = View.GONE; stopGps() }
     }
 
     override fun onLive(values: Map<Metric, Double>) {
         if (session.state == ObdSession.State.OFF) return
         gauges.forEach { (m, g) -> g.value.value = values[m] }
+        val extras = values.filterKeys { !it.gauge }.toSortedMap()
+        extrasText.text = extras.entries.joinToString("   ·   ") { (m, v) -> "${m.title} %.0f ${m.unit}".format(v) }
+        extrasText.visibility = if (extras.isEmpty()) View.GONE else View.VISIBLE
         showBanner(
             when {
                 session.demo -> DEMO_TEXT
-                Metric.RPM !in values -> "Cihaz bağlı ama araç cevap vermiyor. Kontağı aç; HS/MS anahtarı varsa HS konumuna al."
+                session.network == Network.MS -> "MS ağındasın: göstergeler durdu. Araç park hâlinde kalsın."
+                Metric.RPM !in values -> "Cihaz bağlı ama motor beyni cevap vermiyor. Kontağı aç, cihazın anahtarını HS konumuna al."
                 else -> null
             }
         )
-        if (pages[3].visibility == View.VISIBLE) logText.text = session.log.tail()
+        if (pages[LOG].visibility == View.VISIBLE) logText.text = session.log.tail()
     }
 
     override fun onCodes(text: String) { codesText.text = text }
@@ -202,6 +286,7 @@ class MainActivity : Activity(), ObdSession.Listener {
     override fun onScan(progress: BcmScanner.Progress) {
         progress.text?.let {
             findings.addFirst(it)
+            lightStatus.text = it
             if (findings.size > 300) findings.removeLast()
             scanText.text = findings.joinToString("\n")
         }
@@ -212,10 +297,115 @@ class MainActivity : Activity(), ObdSession.Listener {
             scanStatus.text = "%d / %d · %d bulgu · yaklaşık %s kaldı".format(
                 progress.done, progress.total, progress.found, if (eta >= 90) "${(eta + 30) / 60} dk" else "$eta sn",
             )
+            lightStatus.text = scanStatus.text
         }
     }
 
-    override fun onScanEnd(text: String) { scanStatus.text = text }
+    override fun onScanEnd(text: String) { scanStatus.text = text; lightStatus.text = text }
+
+    // ---- Işıklar ----
+
+    override fun onOutputs(outputs: List<Output>) {
+        lightGrid.removeAllViews()
+        outputButtons.clear()
+        val perRow = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) 4 else 2
+        val (named, unnamed) = outputs.partition { it.kind != null }
+        fun section(title: String, items: List<Output>, onClick: (Output) -> Unit) {
+            if (items.isEmpty()) return
+            lightGrid.addView(text(title, 14f, Colors.DIM).apply { setPadding(dp(4), dp(8), 0, dp(4)) })
+            items.chunked(perRow).forEach { line ->
+                val r = row()
+                line.forEach { o ->
+                    val b = button(o.kind?.title ?: "%04X".format(o.did)) { onClick(o) }
+                    b.setOnLongClickListener { askTest(o); true }
+                    outputButtons[o.did] = b
+                    r.addView(b, LinearLayout.LayoutParams(0, dp(64), 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+                }
+                repeat(perRow - line.size) { r.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f).apply { setMargins(dp(4), 0, dp(4), 0) }) }
+                lightGrid.addView(r)
+            }
+        }
+        section("Kontroller: dokun aç/kapat, basılı tut yeniden dene", named.sortedBy { it.kind }, session::toggle)
+        section("Henüz denenmedi: dokun ve ne olduğunu söyle", unnamed, ::askTest)
+        if (outputs.isEmpty()) lightGrid.addView(body(LIGHT_HELP))
+        onLit(lit)
+        outputButtons.values.forEach { it.setOn(session.state == ObdSession.State.ON || session.state == ObdSession.State.LIGHTS) }
+    }
+
+    override fun onLit(dids: Set<Int>) {
+        lit = dids
+        outputButtons.forEach { (did, b) ->
+            b.background = rounded(if (did in dids) Colors.WARN else Colors.LINE)
+            b.setTextColor(if (did in dids) Colors.BG else Colors.TEXT)
+        }
+    }
+
+    override fun onLightsMessage(text: String) { lightStatus.text = text }
+
+    private fun askTest(output: Output) {
+        if (session.state != ObdSession.State.ON) return
+        if (warnedAboutTests) return test(output)
+        AlertDialog.Builder(this)
+            .setTitle("Denemeden önce")
+            .setMessage(
+                "Bu numaranın neyi çalıştıracağını bilmiyoruz. Işık yerine korna, silecek, cam veya kapı kilidi de çalışabilir.\n\n" +
+                    "•  Motor kapalı, kontak açık\n•  Vites boşta, el freni çekili\n•  Camlarda, sileceklerde ve kaputta kimsenin eli yok\n•  Anahtar yanında; araç kendini kilitleyebilir\n\n" +
+                    "Çıkış 1,5 saniye çalışır, sonra kendiliğinden bırakılır."
+            )
+            .setPositiveButton("Hepsi tamam, dene") { _, _ -> warnedAboutTests = true; test(output) }
+            .setNegativeButton("Vazgeç", null).show()
+    }
+
+    private fun test(output: Output) {
+        lightStatus.text = "%04X deneniyor, araca bak…".format(output.did)
+        session.test(output)
+    }
+
+    override fun onTested(output: Output, accepted: Boolean, text: String) {
+        lightStatus.text = "%04X: %s".format(output.did, text)
+        val next = output.copy(pattern = (output.pattern + 1) % Output.PATTERNS.size)
+        val choices = mutableListOf<Pair<String, () -> Unit>>()
+        if (accepted) Kind.entries.forEach { k -> choices += k.title to { session.label(output.copy(kind = k)) } }
+        choices += "Hiçbir şey olmadı: başka değerle dene" to { test(next) }
+        choices += "Tekrar dene" to { test(output) }
+        AlertDialog.Builder(this)
+            .setTitle(if (accepted) "%04X: ne oldu?".format(output.did) else "%04X: %s".format(output.did, text))
+            .setItems(choices.map { it.first }.toTypedArray()) { _, i -> choices[i].second() }
+            .setNegativeButton("Kapat", null).show()
+    }
+
+    private fun play(show: Show) {
+        if (show.lights(0, session.outputs).isEmpty() && show.lights(1, session.outputs).isEmpty()) {
+            lightStatus.text = "Bu şov için önce uygun ışıkları bulup adlandır."
+            return
+        }
+        lightStatus.text = "${show.title} oynuyor (en fazla 1 dakika)"
+        session.play(show)
+    }
+
+    private fun startFinding() {
+        val from = if (session.demo || session.findPoint == 0) "" else "\n\nArama %${100 * session.findPoint / 0x10000} noktasından devam edecek."
+        AlertDialog.Builder(this)
+            .setTitle("Işıkları bul")
+            .setMessage(
+                "BCM'ye hangi çıkış numaralarını tanıdığı sorulur. Bu aşamada hiçbir şey çalıştırılmaz. " +
+                    "Uzun sürebilir; istediğin an durdur, sonra devam eder.\n\n" +
+                    "Araç park hâlinde olsun. Akü boşalmasın diye motoru yalnızca açık havada çalıştır.$from"
+            )
+            .setPositiveButton("Başlat") { _, _ -> findings.clear(); lightStatus.text = "Arama başlıyor…"; session.findOutputs() }
+            .setNegativeButton("Vazgeç", null).show()
+    }
+
+    private fun askClear() {
+        AlertDialog.Builder(this)
+            .setTitle("Arıza kodları silinsin mi?")
+            .setMessage(
+                "Kodlar önce okunup kayda yazılır, sonra silinir. Motor kapalı, kontak açık olmalı.\n\n" +
+                    "Silmek arızayı gidermez ve bu işlem geri alınamaz. Tamire gideceksen önce silme; usta kodları görmek ister."
+            )
+            .setPositiveButton("Sil") { _, _ -> codesText.text = "Siliniyor…"; session.clearCodes() }
+            .setNegativeButton("Vazgeç", null).show()
+    }
 
     private fun startScan(full: Boolean) {
         if (!full) return beginScan(false)
@@ -224,7 +414,8 @@ class MainActivity : Activity(), ObdSession.Listener {
             .setMessage(
                 "65.536 numara tek tek okunur; uzun sürer, kalan süre ekranda görünür. " +
                     "Araç park hâlinde ve el freni çekili olsun. Akü boşalmasın diye motoru çalıştır, ama yalnızca açık havada.\n\n" +
-                    "İstediğin an durdurabilirsin, sonra kaldığı yerden devam eder."
+                    "İstediğin an durdurabilirsin, sonra kaldığı yerden devam eder." +
+                    if (!session.demo && session.scanPoint > 0) "\n\nŞu an %04X numarasından devam edecek.".format(session.scanPoint) else ""
             )
             .setPositiveButton("Başlat") { _, _ -> beginScan(true) }
             .setNegativeButton("Vazgeç", null).show()
@@ -287,7 +478,7 @@ class MainActivity : Activity(), ObdSession.Listener {
             b.setTextColor(if (i == index) Colors.TEXT else Colors.DIM)
             b.background = rounded(if (i == index) Colors.LINE else Color.TRANSPARENT)
         }
-        if (index == 3) logText.text = session.log.tail().ifEmpty { "Henüz kayıt yok." }
+        if (index == LOG) logText.text = session.log.tail().ifEmpty { "Henüz kayıt yok." }
     }
 
     private fun buildUi(): View {
@@ -297,41 +488,61 @@ class MainActivity : Activity(), ObdSession.Listener {
             if (session.state == ObdSession.State.OFF) chooseUsb() else session.disconnect()
         }
         demoButton = button("Demo") { session.connect(DemoTransport(), true) }
+        networkButton = button("Ağ: HS") { changeNetwork() }
         val top = row().apply {
             addView(dot, LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(10) })
             addView(status, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(networkButton, wrap())
             addView(demoButton, wrap())
             addView(usbButton, wrap())
         }
         banner = text("", 14f, Colors.WARN).apply { visibility = View.GONE; setPadding(dp(12), dp(6), dp(12), dp(6)); background = rounded(Colors.CARD) }
 
-        gaugePage = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        gaugeGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        extrasText = text("", 15f).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(6), dp(8), 0); visibility = View.GONE }
+        gaugePage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(gaugeGrid, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(extrasText, LinearLayout.LayoutParams(-1, -2))
+        }
         layoutGauges(resources.configuration.orientation)
 
-        codesText = body("Motor arıza kodlarını görmek için bağlan ve \"Kodları oku\"ya bas.\nBu sürüm kodları silmez, sadece okur.")
+        codesText = body("Bağlan ve \"Kodları oku\"ya bas. Seçili ağdaki bütün modüller okunur.\nHava yastığına hiç dokunulmaz.")
         codesButton = button("Kodları oku", Colors.ACCENT) { codesText.text = "Okunuyor…"; session.readCodes() }
+
+        clearButton = button("Kodları sil") { askClear() }
+
+        lightStatus = text("Işıklar BCM'den yönetilir. Önce \"Ağ\" düğmesiyle MS'ye geç, sonra ışıkları bul.", 14f, Colors.DIM)
+        findButton = button("Işıkları bul", Colors.ACCENT) { startFinding() }
+        lightStop = button("Durdur") { session.stopAll() }
+        lightGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val shows = row()
+        Show.entries.forEach { s -> button(s.title) { play(s) }.also { showButtons += it; shows.addView(it, wrap()) } }
+        val showScroll = HorizontalScrollView(this).apply { addView(shows); isHorizontalScrollBarEnabled = false }
 
         scanStatus = text("Gövde beynini (BCM) sadece okur, araçta hiçbir şeyi değiştirmez. Önce hızlı taramayı yap.", 14f, Colors.DIM)
         scanBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal)
         scanText = body("").apply { typeface = Typeface.MONOSPACE }
         quickButton = button("Hızlı tarama", Colors.ACCENT) { startScan(false) }
         fullButton = button("Geniş tarama") { startScan(true) }
-        stopButton = button("Durdur") { scanStatus.text = "Durduruluyor…"; session.stopScan() }
+        stopButton = button("Durdur") { scanStatus.text = "Durduruluyor…"; session.stopAll() }
 
         logText = body("").apply { typeface = Typeface.MONOSPACE; textSize = 12f }
 
         pages += gaugePage
-        pages += page(listOf(codesButton), codesText)
+        pages += page(listOf(codesButton, clearButton), codesText)
+        pages += page(listOf(findButton, lightStop), lightGrid, lightStatus, showScroll)
         pages += page(listOf(quickButton, fullButton, stopButton), scanText, scanStatus, scanBar)
         pages += page(listOf(button("Paylaş", Colors.ACCENT) { share() }, button("Cihaza kaydet") { saveToDevice() }), logText)
         content = FrameLayout(this).apply { pages.forEach { addView(it, FrameLayout.LayoutParams(-1, -1)) } }
 
         val tabRow = row()
-        listOf("Gösterge", "Arıza kodu", "BCM tarama", "Kayıt").forEachIndexed { i, title ->
-            val b = button(title) { showTab(i) }
+        listOf("Gösterge", "Arıza kodu", "Işıklar", "BCM tarama", "Kayıt").forEachIndexed { i, title ->
+            val b = button(title) { showTab(i) }.apply { setPadding(dp(2), 0, dp(2), 0) }
             tabs += b
             tabRow.addView(b, LinearLayout.LayoutParams(0, dp(52), 1f).apply { setMargins(dp(3), 0, dp(3), 0) })
         }
+        onOutputs(emptyList())
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Colors.BG)
@@ -345,19 +556,19 @@ class MainActivity : Activity(), ObdSession.Listener {
 
     private fun layoutGauges(orientation: Int) {
         val perRow = if (orientation == Configuration.ORIENTATION_LANDSCAPE) 4 else 2
-        for (i in 0 until gaugePage.childCount) (gaugePage.getChildAt(i) as LinearLayout).removeAllViews()
-        gaugePage.removeAllViews()
+        for (i in 0 until gaugeGrid.childCount) (gaugeGrid.getChildAt(i) as LinearLayout).removeAllViews()
+        gaugeGrid.removeAllViews()
         gauges.values.map { it.value }.chunked(perRow).forEach { line ->
             val r = LinearLayout(this)
             line.forEach { g ->
                 g.background = rounded(Colors.CARD)
                 r.addView(g, LinearLayout.LayoutParams(0, -1, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
             }
-            gaugePage.addView(r, LinearLayout.LayoutParams(-1, 0, 1f))
+            gaugeGrid.addView(r, LinearLayout.LayoutParams(-1, 0, 1f))
         }
     }
 
-    private fun page(buttons: List<Button>, body: TextView, vararg extra: View) = LinearLayout(this).apply {
+    private fun page(buttons: List<Button>, body: View, vararg extra: View) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         addView(row().apply { buttons.forEach { addView(it, wrap()) } })
         extra.forEach { addView(it, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) }) }
@@ -395,6 +606,8 @@ class MainActivity : Activity(), ObdSession.Listener {
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
 
     private companion object {
+        const val LOG = 4
+        const val LIGHT_HELP = "1.  Üstteki \"Ağ\" düğmesiyle MS'ye geç, cihazın anahtarını da MS yap.\n2.  \"Işıkları bul\"a bas ve bekle.\n3.  Çıkan numaraları tek tek dene, ne yandığını seç.\n4.  Adını verdiklerin düğme olur, şovlar da onları kullanır."
         const val PERMISSION = "com.fiesta.obd.USB_PERMISSION"
         const val EXPORT_NAME = "fiesta-obd-kayit.txt"
         const val DEMO_TEXT = "DEMO: değerler uydurma, araçla bağlantı yok."

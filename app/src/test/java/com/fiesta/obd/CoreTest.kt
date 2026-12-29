@@ -87,9 +87,9 @@ class CoreTest {
         assertTrue(e.message!!.contains("ELM327 cevap vermedi"))
     }
 
-    private fun scanner(t: Transport, lines: MutableList<String>, cancelled: () -> Boolean = { false }): BcmScanner {
-        val elm = Elm327(t) {}.also { it.connect() }
-        return BcmScanner(elm, { lines += it }, cancelled) {}
+    private fun scanner(t: Transport, lines: MutableList<String>, cancelled: () -> Boolean = { false }, stop: () -> String? = { null }): BcmScanner {
+        val elm = Elm327(t) {}.also { it.connect(); it.use(Network.MS) }
+        return BcmScanner(elm, { lines += it }, cancelled, stop) {}
     }
 
     @Test fun `demo hizli tarama`() {
@@ -97,13 +97,14 @@ class CoreTest {
         scanner(DemoTransport(0, moving = false), lines).quick()
         assertTrue(lines.contains("Gövde (BCM): VAR"))
         assertTrue(lines.contains("Klima (HVAC): cevap yok"))
+        assertTrue(lines.contains("Motor (PCM): cevap yok"))
         assertTrue(lines.contains("DID DE00 = 12 34 56 78"))
         assertTrue(lines.any { it.startsWith("DID DE01 = RET 33") })
         assertTrue(lines.any { it.startsWith("DID F111 = 44 45 4D 4F") })
     }
 
     @Test fun `hareket halinde tarama yapilmaz`() {
-        val e = assertThrows(BcmScanner.Stopped::class.java) { scanner(DemoTransport(0, moving = true), mutableListOf()).quick() }
+        val e = assertThrows(BcmScanner.Stopped::class.java) { scanner(DemoTransport(0), mutableListOf(), stop = { "hareket" }).quick() }
         assertTrue(e.message!!.contains("hareket"))
     }
 
@@ -116,14 +117,14 @@ class CoreTest {
         scanner(spy, mutableListOf()).full(0xF000) {}
         assertFalse(sent.contains("22F190"))
         assertTrue(sent.contains("22F191") && sent.contains("22FFFF"))
-        assertTrue(sent.all { it.isEmpty() || it.startsWith("AT") || it.startsWith("22") || it == "010D" })
+        assertTrue(sent.all { it.isEmpty() || it.startsWith("AT") || it.startsWith("22") })
     }
 
     @Test fun `durdurulan ve susan tarama kaldigi yeri saklar`() {
         var n = 0
         var point = -1
         assertThrows(BcmScanner.Stopped::class.java) {
-            scanner(DemoTransport(0, moving = false), mutableListOf()) { n++ >= 250 }.full(0x1000) { point = it }
+            scanner(DemoTransport(0, moving = false), mutableListOf(), cancelled = { n++ >= 250 }).full(0x1000) { point = it }
         }
         assertEquals(0x1000 + 250, point)
 
@@ -141,6 +142,14 @@ class CoreTest {
         override fun onCodes(text: String) { codes = text }
         override fun onScan(progress: BcmScanner.Progress) = Unit
         override fun onScanEnd(text: String) { scanEnd = text }
+        @Volatile var lit: Set<Int> = emptySet()
+        @Volatile var message = ""
+        @Volatile var tested = ""
+        val everLit = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+        override fun onOutputs(outputs: List<Output>) = Unit
+        override fun onLit(dids: Set<Int>) { lit = dids; everLit += dids }
+        override fun onLightsMessage(text: String) { message = text }
+        override fun onTested(output: Output, accepted: Boolean, text: String) { tested = "%04X %s".format(output.did, accepted) }
     }
 
     private fun until(what: String, check: () -> Boolean) {
@@ -154,9 +163,13 @@ class CoreTest {
         repeat(2) {
             r.live = emptyMap(); r.codes = ""; r.scanEnd = ""
             s.connect(DemoTransport(0), true)
-            until("tüm göstergeler") { r.live.size == Metric.entries.size }
+            until("tüm göstergeler") { r.live.keys.containsAll(Metric.entries.filter { it.gauge } + Metric.RAIL + Metric.AMBIENT) }
+            until("hazır") { s.state == ObdSession.State.ON }
             s.readCodes()
             until("kodlar") { "P0401" in r.codes }
+            until("hazır") { s.state == ObdSession.State.ON }
+            s.switchNetwork(Network.MS)
+            until("MS") { s.network == Network.MS && s.state == ObdSession.State.ON }
             s.scan(false)
             until("tarama") { r.scanEnd.startsWith("Tarama bitti") }
             s.disconnect()
@@ -180,5 +193,129 @@ class CoreTest {
         pulled = true
         until("kapanma") { s.state == ObdSession.State.OFF }
         assertEquals("USB çekildi", s.statusText)
+    }
+
+    /** Araca giden komutları kaydeden demo. */
+    private class Spy(val demo: DemoTransport = DemoTransport(0)) : Transport by demo {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        override fun write(data: ByteArray) { sent += String(data).trim(); demo.write(data) }
+    }
+
+    @Test fun `ms hatti ve cihaz destegi`() {
+        val spy = Spy()
+        Elm327(spy) {}.apply { connect(); use(Network.MS) }
+        assertEquals(listOf("ATPB8104", "ATSPB"), spy.sent.takeLast(2))
+        val old = ScriptTransport { c, _ -> if (c == "ATI") "ELM327 v1.2" else if (c.startsWith("ATPB")) "?" else "OK" }
+        val elm = Elm327(old) {}.also { it.connect() }
+        assertThrows(IOException::class.java) { elm.use(Network.MS) }
+    }
+
+    @Test fun `cikis kontrolu yalnizca bcm icin`() {
+        val spy = Spy()
+        val elm = Elm327(spy) {}.also { it.connect() }
+        for (m in Modules.ALL - Modules.BCM) {
+            elm.select(m)
+            assertThrows(IllegalStateException::class.java) { elm.driveOutput(Output(0x4010, 1)) }
+            assertThrows(IllegalStateException::class.java) { elm.releaseOutput(0x4010) }
+        }
+        assertTrue(spy.sent.none { it.startsWith("2F") })
+    }
+
+    @Test fun `tek cevap kisayolunu bilmeyen kopya cihazda da calisir`() {
+        val t = ScriptTransport { c, _ ->
+            when { c == "ATI" -> "ELM327 v1.5"; c.startsWith("AT") -> "OK"; c.length % 2 == 1 -> "?"; else -> "410D05" }
+        }
+        val elm = Elm327(t) {}.also { it.connect(); it.select(Modules.PCM) }
+        repeat(5) { assertTrue(elm.request(0x01, 0x0D) is Reply.Data) }
+        assertEquals(3, t.sent.count { it == "010D1" })
+    }
+
+    private fun finder(bcm: (String) -> String): OutputFinder {
+        val t = ScriptTransport { c, _ -> if (c == "ATI") "ELM327 v1.5" else if (c.startsWith("AT")) "OK" else if (c.startsWith("2F")) bcm(c) else "62F1110102" }
+        return OutputFinder(Elm327(t) {}.also { it.connect() }, {}, { null }) {}
+    }
+
+    @Test fun `arama hicbir cikisi calistirmaz`() {
+        val spy = Spy()
+        val elm = Elm327(spy) {}.also { it.connect(); it.use(Network.MS) }
+        val got = mutableListOf<Int>()
+        OutputFinder(elm, {}, { null }) {}.run((0x4000..0x407F).toList(), 0, {}) { got += it.did }
+        assertEquals(listOf(0x4010, 0x4011, 0x4020, 0x4021, 0x4030, 0x4050), got)
+        val io = spy.sent.filter { it.startsWith("2F") }
+        assertTrue(io.isNotEmpty() && io.all { it.length in 8..9 && it.substring(6, 8) == "00" })
+        assertEquals("1001", spy.sent.last())
+        assertEquals(0x10000, OutputFinder.ORDER.toSet().size)
+    }
+
+    @Test fun `izin vermeyen bcm aramayi durdurur`() {
+        val e = assertThrows(BcmScanner.Stopped::class.java) { finder { "7F2F11" }.run((0..999).toList(), 0, {}) {} }
+        assertTrue(e.message!!.contains("izin vermiyor"))
+        val all = assertThrows(BcmScanner.Stopped::class.java) { finder { "7F2F33" }.run((0..999).toList(), 0, {}) {} }
+        assertTrue(all.message!!.contains("33"))
+    }
+
+    @Test fun `sovlar yalnizca adlandirilmis isiklari kullanir`() {
+        val outs = Kind.entries.mapIndexed { i, k -> Output(i, 1, 0, k) } + Output(99, 1)
+        for (s in Show.entries) for (step in 0..60) assertTrue(s.lights(step, outs).all { it.kind!!.light })
+        for (s in Show.entries) for (step in 0..60) {
+            s.lights(step, emptyList())
+            s.lights(step, listOf(Output(1, 1, 0, Kind.LEFT)))
+            s.lights(step, outs.take(2))
+        }
+    }
+
+    @Test fun `isik ac kapat, sov ve kapanista birakma`() {
+        val r = Recorder()
+        val spy = Spy()
+        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        s.connect(spy, true)
+        fun ready() = until("hazır") { s.state == ObdSession.State.ON }
+        ready(); s.switchNetwork(Network.MS)
+        until("MS") { s.network == Network.MS }; ready()
+        s.findOutputs()
+        until("arama") { r.scanEnd.startsWith("Arama bitti: 6") }; ready()
+        s.test(s.outputs.first())
+        until("deneme") { r.tested == "4010 true" }; ready()
+        s.outputs.take(3).zip(listOf(Kind.LEFT, Kind.RIGHT, Kind.CABIN)).forEach { (o, k) -> s.label(o.copy(kind = k)) }
+
+        val (left, right) = s.outputs
+        s.toggle(left); until("sol") { r.lit == setOf(left.did) }
+        s.toggle(right); until("ikisi") { r.lit == setOf(left.did, right.did) }
+        Thread.sleep(2300) // oturum canlı tutulmalı
+        assertTrue("3E00" in spy.sent)
+        s.toggle(left); s.toggle(right); until("kapandı") { r.lit.isEmpty() }; ready()
+
+        r.everLit.clear()
+        s.play(Show.CHASE); until("hepsi sırayla") { r.everLit.size == 3 }
+        s.gpsSpeed = 30.0
+        until("hareket edince durur") { r.lit.isEmpty() && "hareket" in r.message }; ready()
+        s.play(Show.CHASE); Thread.sleep(200); assertTrue(r.lit.isEmpty()); ready()
+        s.gpsSpeed = null
+
+        // Çalıştırılan her çıkış en sonunda bırakılmış olmalı.
+        s.toggle(left); until("sol") { r.lit == setOf(left.did) }
+        s.disconnect(); until("kapanma") { s.state == ObdSession.State.OFF }
+        for (o in s.outputs) {
+            val last = spy.sent.lastOrNull { it.startsWith("2F%04X".format(o.did)) } ?: continue
+            assertEquals("00", last.substring(6, 8))
+        }
+        assertEquals("1001", spy.sent.last { !it.startsWith("AT") })
+    }
+
+    @Test fun `kod silme motor calisirken reddedilir`() {
+        val r = Recorder()
+        val spy = Spy()
+        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        s.connect(spy, true)
+        until("hazır") { s.state == ObdSession.State.ON }
+        s.clearCodes()
+        until("ret") { "motoru durdur" in r.codes }
+        assertTrue(spy.sent.none { it == "04" || it.startsWith("14") })
+        spy.demo.engineOn = false
+        until("hazır") { s.state == ObdSession.State.ON }
+        s.clearCodes()
+        until("silindi") { "Motor (PCM): silindi" in r.codes && "P0401" in r.codes }
+        s.disconnect()
+        until("kapanma") { s.state == ObdSession.State.OFF }
     }
 }

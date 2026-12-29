@@ -19,21 +19,26 @@ data class Module(val name: String, val address: Int)
 /**
  * ELM327 komut katmanı.
  *
- * GÜVENLİK: Araca yalnızca [READ_ONLY_SERVICES] içindeki okuma servisleri gönderilebilir.
- * Yazma, sıfırlama, çıkış kontrolü ve kod silme servisleri [request] tarafından reddedilir.
+ * GÜVENLİK: [request] yalnızca [READ_ONLY_SERVICES] içindeki okuma servislerini gönderir.
+ * Bunun dışında araca gidebilenler alttaki dar kapsamlı işlevlerdir: teşhis oturumu, geçici çıkış
+ * kontrolü (yalnızca BCM) ve arıza kodu silme. Kalıcı ayar yazma, modül sıfırlama, güvenlik
+ * erişimi ve yazılım yükleme servisleri bilerek yoktur.
  */
 class Elm327(private val transport: Transport, private val log: (String) -> Unit) {
     /** Uzun taramada kaydı şişirmemek için ham trafiği yazmaz. */
     var quiet = false
     private var target: Module? = null
+    private var fastMisses = 0
+
+    /** Son istek hatta cevapsız mı kaldı? */
+    var lastFailed = false; private set
 
     /** Doğru hızı bulur, cihazı hazırlar ve sürüm yazısını döner. */
     fun connect(cancelled: () -> Boolean = { false }): String {
         transport.open()
         val version = detect(cancelled)
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATCAF1", "ATAT1", "ATST32")) at(c)
-        at("ATSP6") // Ford HS-CAN: 11 bit, 500 kbit/s
-        target = null
+        use(Network.HS)
         return version
     }
 
@@ -58,6 +63,19 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         throw IOException("USB açıldı ama ELM327 cevap vermedi. OBD ucu araca takılı mı?")
     }
 
+    /** Hattı seçer. Cihazın üzerindeki anahtarı kullanıcı çevirmelidir. */
+    fun use(network: Network) {
+        target = null
+        when (network) {
+            Network.HS -> at("ATSP6") // 11 bit, 500 kbit/s
+            Network.MS -> {
+                // Kullanıcı protokolü B: 11 bit, ISO 15765 biçimi, 500/4 = 125 kbit/s
+                if (!at("ATPB8104").contains("OK")) throw IOException("Bu OBD cihazı MS hattı ayarını (ATPB) desteklemiyor")
+                at("ATSPB")
+            }
+        }
+    }
+
     fun voltage(): Double? = at("ATRV").let { Regex("""\d+\.\d+""").find(it)?.value?.toDoubleOrNull() }
 
     fun select(module: Module) {
@@ -77,9 +95,42 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         require(bytes.isNotEmpty() && bytes[0] in READ_ONLY_SERVICES) {
             "Yalnızca okuma servislerine izin var"
         }
+        return send(bytes)
+    }
+
+    fun extendedSession() = send(intArrayOf(0x10, 0x03))
+    fun defaultSession() = send(intArrayOf(0x10, 0x01))
+    fun keepAlive() = send(intArrayOf(0x3E, 0x00))
+
+    /** Çıkışın kontrolünü modüle geri verir; hiçbir şeyi çalıştırmaz. */
+    fun releaseOutput(did: Int): Reply {
+        requireBcm()
+        return send(intArrayOf(0x2F, did shr 8, did and 0xFF, 0x00))
+    }
+
+    /** Çıkışı geçici olarak çalıştırır. Oturum bitince modül kendiliğinden normale döner. */
+    fun driveOutput(output: Output): Reply {
+        requireBcm()
+        return send(intArrayOf(0x2F, output.did shr 8, output.did and 0xFF, 0x03) + output.payload())
+    }
+
+    fun clearCodes(): Reply =
+        if (target == Modules.PCM) send(intArrayOf(0x04)) else send(intArrayOf(0x14, 0xFF, 0xFF, 0xFF))
+
+    private fun requireBcm() = check(target == Modules.BCM) { "Çıkış kontrolü yalnızca BCM için" }
+
+    private fun send(bytes: IntArray): Reply {
         val command = bytes.joinToString("") { "%02X".format(it) }
-        val raw = exchange(command, 5000) ?: return Reply.Failure("Zaman aşımı")
-        return parse(raw, bytes[0])
+        // Sondaki "1": tek cevap gelince bekleme. Uzun cevaplarda ve bazı kopya cihazlarda işe
+        // yaramaz; o zaman normal biçimde yeniden sorulur.
+        if (bytes[0] in FAST_SERVICES && fastMisses < 3) {
+            val r = exchange(command + "1", 2000)?.let { parse(it, bytes[0]) }
+            val unclear = r == null || (r is Reply.Failure && r.reason != "NO DATA") || r == Reply.Negative(0x78)
+            if (!unclear) { fastMisses = 0; return r!!.also { lastFailed = it is Reply.Failure } }
+            fastMisses++
+        }
+        val raw = exchange(command, 5000)
+        return (if (raw == null) Reply.Failure("Zaman aşımı") else parse(raw, bytes[0])).also { lastFailed = it is Reply.Failure }
     }
 
     private fun at(command: String): String = exchange(command, 1500).orEmpty()
@@ -113,6 +164,8 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
     companion object {
         /** 01 canlı veri, 03/07 arıza kodu, 19 modül arıza kodu, 22 veri okuma. */
         val READ_ONLY_SERVICES = setOf(0x01, 0x03, 0x07, 0x19, 0x22)
+
+        private val FAST_SERVICES = setOf(0x01, 0x2F)
 
         private val HEX = Regex("[0-9A-F]+")
         private val LENGTH = Regex("[0-9A-F]{3}")

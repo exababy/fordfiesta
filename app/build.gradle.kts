@@ -11,8 +11,8 @@ android {
         applicationId = "com.fiesta.obd"
         minSdk = 21
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
     signingConfigs {
         // Sabit debug anahtarı: yeni sürüm eskisini silmeden üzerine kurulabilsin.

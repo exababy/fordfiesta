@@ -51,6 +51,26 @@ class ScreenTest {
         a.click("Arıza kodu"); a.click("Kodları oku")
         a.until("kodlar") { a.texts().any { "P0401" in it.text } }
         a.shot("$prefix-2-kodlar")
+        fun ready() = a.until("hazır") { a.session.state == ObdSession.State.ON }
+        fun dialog(button: Int) {
+            shadowOf(Looper.getMainLooper()).idle()
+            (org.robolectric.shadows.ShadowDialog.getLatestDialog() as android.app.AlertDialog).getButton(button).performClick()
+        }
+        val ok = android.content.DialogInterface.BUTTON_POSITIVE
+        ready(); a.click("Ağ: HS"); dialog(ok)
+        a.until("MS") { a.session.network == Network.MS }; ready()
+        a.click("Işıklar")
+        a.shot("$prefix-5-isik-bos")
+        a.click("Işıkları bul"); dialog(ok)
+        a.until("arama") { a.texts().any { it.text.startsWith("Arama bitti") } }; ready()
+        a.click("4010"); dialog(ok)
+        a.until("deneme") { a.texts().any { "kabul etti" in it.text } }; ready()
+        val kinds = listOf(Kind.LEFT, Kind.RIGHT, Kind.PARK, Kind.LOW, Kind.CABIN)
+        a.session.outputs.zip(kinds).forEach { (o, k) -> a.session.label(o.copy(kind = k)) }
+        a.click("Partiyi başlat")
+        a.until("şov") { a.session.state == ObdSession.State.LIGHTS && a.texts().any { it.currentTextColor == Colors.BG && it.text == Kind.LEFT.title } }
+        a.shot("$prefix-6-sov")
+        a.click("Durdur"); ready()
         a.click("BCM tarama"); a.click("Hızlı tarama")
         a.until("tarama") { a.texts().any { it.text.startsWith("Tarama bitti") } }
         a.shot("$prefix-3-tarama")
