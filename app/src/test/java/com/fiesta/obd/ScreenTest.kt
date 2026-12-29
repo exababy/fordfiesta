@@ -47,6 +47,7 @@ class ScreenTest {
         a.shot("$prefix-0-kapali")
         a.click("Demo")
         a.until("göstergeler") { a.texts().any { it.text.startsWith("DEMO:") } && all(a.window.decorView).filterIsInstance<GaugeView>().all { it.value != null } }
+        a.until("yüzdeli ek değerler") { a.texts().any { "Gaz pedalı" in it.text && "Yakıt" in it.text } }
         a.shot("$prefix-1-gosterge")
         a.click("Arıza kodu"); a.click("Kodları oku")
         a.until("kodlar") { a.texts().any { "P0401" in it.text } }

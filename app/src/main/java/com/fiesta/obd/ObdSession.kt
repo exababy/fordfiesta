@@ -74,7 +74,7 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         worker.execute {
             guarded {
                 transport = t
-                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.2, ${t.name}")
+                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.3, ${t.name}")
                 val e = Elm327(t, log::add)
                 val version = e.connect { closing }
                 elm = e

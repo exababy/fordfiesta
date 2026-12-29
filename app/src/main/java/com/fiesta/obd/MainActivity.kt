@@ -114,6 +114,7 @@ class MainActivity : Activity(), ObdSession.Listener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         session = ObdSession(filesDir) { main.post(it) }
         session.listener = this
+        recordCrashes()
         setContentView(buildUi())
         // Alıcı izni sisteme yeniden sorduğu için dışarıdan sahte yayın gelse de zararsızdır.
         val filter = IntentFilter(PERMISSION)
@@ -122,6 +123,16 @@ class MainActivity : Activity(), ObdSession.Listener {
         showTab(0)
         onState(session.state, session.statusText)
         if (state == null) connectAttached(intent)
+    }
+
+    /** Çökme olursa sebebi kayıt dosyasına düşsün; sonra sistem olağan işini yapsın. */
+    private fun recordCrashes() {
+        val system = Thread.getDefaultUncaughtExceptionHandler()
+        val log = session.log
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching { log.add("ÇÖKME: " + error.stackTraceToString()) }
+            system?.uncaughtException(thread, error)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -247,7 +258,10 @@ class MainActivity : Activity(), ObdSession.Listener {
         )
         usbButton.text = if (off) "USB bağlan" else "Bağlantıyı kes"
         demoButton.visibility = if (off) View.VISIBLE else View.GONE
-        showBanner(if (!off && session.demo) DEMO_TEXT else null)
+        // Uzun hata metni üst satıra sığmıyor; tamamı uyarı satırında görünsün.
+        val error = off && text != "Bağlı değil"
+        if (error) status.text = "Bağlanamadı"
+        showBanner(if (error) text else if (!off && session.demo) DEMO_TEXT else null)
         codesButton.setOn(on)
         clearButton.setOn(on)
         networkButton.visibility = if (off || state == ObdSession.State.CONNECTING) View.GONE else View.VISIBLE
@@ -268,7 +282,7 @@ class MainActivity : Activity(), ObdSession.Listener {
         if (session.state == ObdSession.State.OFF) return
         gauges.forEach { (m, g) -> g.value.value = values[m] }
         val extras = values.filterKeys { !it.gauge }.toSortedMap()
-        extrasText.text = extras.entries.joinToString("   ·   ") { (m, v) -> "${m.title} %.0f ${m.unit}".format(v) }
+        extrasText.text = extras.entries.joinToString("   ·   ") { (m, v) -> "${m.title} ${Math.round(v)} ${m.unit}" }
         extrasText.visibility = if (extras.isEmpty()) View.GONE else View.VISIBLE
         showBanner(
             when {

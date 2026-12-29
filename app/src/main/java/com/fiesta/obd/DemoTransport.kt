@@ -51,10 +51,13 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         val speed = if (moving) (60 + 40 * wave(12.0)).toInt() else 0
         return when (c) {
             "0100" -> "4100983B0017" // gerçek araçtan alınan destek listesi
-            "0120" -> "412020000001"
-            "0140" -> "414004000000"
+            "0120" -> "412020028001"
+            "0140" -> "414004800000"
             "0123" -> "4123%04X".format((3200 + 900 * wave(12.0)).toInt())
             "0146" -> "4146%02X".format(40 + 10)
+            "0149" -> "4149%02X".format((90 + 60 * wave(7.0)).toInt())
+            "012F" -> "412F80"
+            "0131" -> "41310123"
             "011F" -> "411F0258"
             "010C" -> "410C%04X".format(rpm)
             "010D" -> "410D%02X".format(speed)

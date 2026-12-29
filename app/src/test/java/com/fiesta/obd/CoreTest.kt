@@ -82,9 +82,19 @@ class CoreTest {
         assertEquals("ELM327 v1.4b · 115200", Elm327(t) {}.connect())
     }
 
+    @Test fun `ilk acilista susan cihaz yeniden acilinca bulunur`() {
+        var opens = 0
+        val t = ScriptTransport(listOf(38400, 115200)) { c, baud ->
+            if (opens < 2 || baud != 38400) null else if (c == "ATI") "ELM327 v1.5" else "OK"
+        }
+        val counting = object : Transport by t { override fun open() { opens++ } }
+        assertEquals("ELM327 v1.5 · 38400", Elm327(counting) {}.connect())
+        assertEquals(2, opens)
+    }
+
     @Test fun `cevap vermeyen cihaz anlasilir hata verir`() {
         val e = assertThrows(IOException::class.java) { Elm327(ScriptTransport { _, _ -> null }) {}.connect() }
-        assertTrue(e.message!!.contains("ELM327 cevap vermedi"))
+        assertTrue(e.message!!.contains("cevap vermedi"))
     }
 
     private fun scanner(t: Transport, lines: MutableList<String>, cancelled: () -> Boolean = { false }, stop: () -> String? = { null }): BcmScanner {

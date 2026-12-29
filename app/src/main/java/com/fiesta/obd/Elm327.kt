@@ -35,15 +35,32 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
 
     /** Doğru hızı bulur, cihazı hazırlar ve sürüm yazısını döner. */
     fun connect(cancelled: () -> Boolean = { false }): String {
-        transport.open()
-        val version = detect(cancelled)
+        val version = open(cancelled)
         for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATCAF1", "ATAT1", "ATST32")) at(c)
         use(Network.HS)
         return version
     }
 
-    private fun detect(cancelled: () -> Boolean): String {
-        for (baud in transport.baudRates) {
+    /**
+     * Uygulama bağlıyken kapanırsa cihaz veya USB çipi ilk açılışta sessiz kalabiliyor. Bu yüzden
+     * bütün hızları gezmeden önce hattı kapatıp açarak en olası hız yeniden denenir.
+     */
+    private fun open(cancelled: () -> Boolean): String {
+        val usual = transport.baudRates.take(1)
+        repeat(3) {
+            transport.open()
+            detect(usual, cancelled)?.let { return it }
+            log("Cevap yok, USB yeniden açılıyor")
+            transport.close()
+            Thread.sleep(300)
+        }
+        transport.open()
+        return detect(transport.baudRates.drop(1), cancelled)
+            ?: throw IOException("USB açıldı ama OBD cihazı cevap vermedi. OBD ucu araca tam takılı mı? USB'yi çıkarıp takarak yeniden dene.")
+    }
+
+    private fun detect(bauds: List<Int>, cancelled: () -> Boolean): String? {
+        for (baud in bauds) {
             if (cancelled()) throw IOException("Bağlantı iptal edildi")
             try {
                 transport.setBaud(baud)
@@ -60,7 +77,7 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
                 return "$line · $baud"
             }
         }
-        throw IOException("USB açıldı ama ELM327 cevap vermedi. OBD ucu araca takılı mı?")
+        return null
     }
 
     /** Hattı seçer. Cihazın üzerindeki anahtarı kullanıcı çevirmelidir. */
