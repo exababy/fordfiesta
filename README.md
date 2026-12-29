@@ -14,9 +14,8 @@ Ford Fiesta 1.4 TDCi (2010) için, USB ELM327 ile çalışan Android uygulaması
 Motor, ABS, gösterge ve direksiyon HS hattında cevap veriyor. BCM HS'de cevap vermediği için MS
 hattında (125 kbit/s) aranıyor; bunun için cihazın üzerindeki HS/MS anahtarı da çevrilmeli.
 
-MS'ye geçerken uygulama önce HS'de dinleyerek hangi 125 kbit/s ayarının gerçekten işlediğini ölçer.
-Bazı kopya ELM327'ler `ATPB` komutuna OK deyip uygulamıyor; o zaman ayar OBD cihazının kendi
-hafızasına yazılır (PP 2A, 2C-2F). İşe yaramazsa önceki değerler geri konur.
+MS'ye geçerken uygulama USB'nin DTR/RTS uçlarının her birleşimini dener; bazı HS/MS cihazlarında hattı
+RTS'ye bağlı bir röle değiştirir (FORScan'deki "RTS Relay"). HS trafiği duyulan birleşimde istek göndermez.
 
 ## Sınırlar
 

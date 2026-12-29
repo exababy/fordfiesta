@@ -17,9 +17,7 @@ import org.robolectric.annotation.GraphicsMode
 import java.io.File
 
 /** Demo akışını gerçek ekranda dolaşır ve build/ekran altına görüntü bırakır. */
-@RunWith(RobolectricTestRunner::class)
-@GraphicsMode(GraphicsMode.Mode.NATIVE)
-class ScreenTest {
+abstract class ScreenWalk {
     private fun all(v: View): List<View> = listOf(v) + ((v as? ViewGroup)?.let { g -> (0 until g.childCount).flatMap { all(g.getChildAt(it)) } } ?: emptyList())
     private fun MainActivity.texts() = all(window.decorView).filterIsInstance<TextView>().filter { it.isShown }
     private fun MainActivity.click(title: String) = texts().first { it.text.toString() == title }.also { assertTrue(it.isEnabled) }.performClick()
@@ -41,7 +39,7 @@ class ScreenTest {
         File("build/ekran/$name.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
 
-    private fun walk(prefix: String) {
+    protected fun walk(prefix: String) {
         val c = Robolectric.buildActivity(MainActivity::class.java).setup()
         val a = c.get()
         a.shot("$prefix-0-kapali")
@@ -83,7 +81,16 @@ class ScreenTest {
         a.until("kapanma") { a.session.state == ObdSession.State.OFF }
         c.pause().stop().destroy()
     }
+}
 
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class LandscapeScreenTest : ScreenWalk() {
     @Test @Config(sdk = [33], qualifiers = "w1024dp-h600dp-land-mdpi") fun yatayEkran() = walk("yatay")
+}
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class PortraitScreenTest : ScreenWalk() {
     @Test @Config(sdk = [28], qualifiers = "w480dp-h800dp-port-mdpi") fun dikeyEskiAndroid() = walk("dikey")
 }

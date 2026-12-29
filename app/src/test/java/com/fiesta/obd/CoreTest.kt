@@ -217,22 +217,18 @@ class CoreTest {
     }
 
     /**
-     * Anahtarı kullanıcı çeviren sahte cihaz. [honest] değilse ATPB'ye OK der ama hızı değiştirmez;
-     * yalnızca hafızadaki ayar işler. [flips]: uygulama isteyince anahtar MS'ye geçer.
+     * Anahtarı kullanıcı çeviren sahte cihaz. [flips]: uygulama isteyince anahtar MS'ye geçer.
+     * [msLines]: MS alıcısı yalnızca bu USB hatlarıyla çalışır (null: hepsiyle). [relay]: anahtar
+     * yok, MS'ye [msLines] geçirir. [wired] değilse MS hattında kimse yoktur.
      */
-    private inner class Clone(val honest: Boolean, val flips: Boolean = true, val wired: Boolean = true) : Transport {
+    private inner class Clone(val flips: Boolean = true, val wired: Boolean = true, val msLines: Lines? = null, val relay: Boolean = false) : Transport {
         override val name = "kopya"
         override val baudRates = listOf(38400)
-        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
-        @Volatile var onMs = false
-        val memory = mutableMapOf("2A" to "38", "2C" to "E0", "2D" to "04", "2E" to "80", "2F" to "0A")
-        val on = memory.mapValues { false }.toMutableMap()
-        /** Hafıza ATZ ile değil, yalnızca sökülüp takılınca işler. */
-        var needsReplug = false
-        var ignoreC = false
-        fun replug() { active = memory.filterKeys { on[it] == true } }
-        private var active = mapOf<String, String>()
-        private var special = 500
+        @Volatile var switched = false
+        @Volatile var usb = Lines.NORMAL
+        private val onMs get() = if (relay) usb == msLines else switched
+        private val alive get() = onMs && wired && (msLines == null || usb == msLines)
+        private var special = 125
         private var speed = 500
         private var header = ""
         private var out = ""
@@ -240,101 +236,76 @@ class CoreTest {
         @Volatile var disturbed = 0
         override fun open() = Unit
         override fun setBaud(baud: Int) = Unit
+        override fun setLines(lines: Lines) { usb = lines }
         override fun close() = Unit
         override fun read(timeoutMs: Int): ByteArray { if (out.isEmpty()) Thread.sleep(2); return out.toByteArray().also { out = "" } }
         override fun write(data: ByteArray) {
-            val c = String(data).trim(); sent += c
-            if (c == "ATMA") { if (speed == 500 && !onMs) out += "2010C8000\r"; if (speed == 125 && onMs && wired) out += "2F0010203\r"; return }
+            val c = String(data).trim()
+            if (c == "ATMA") { if (speed == 500 && !onMs) out += "2010C8000\r"; if (speed == 125 && alive) out += "2F0010203\r"; return }
             out += reply(c) + "\r\r>"
         }
-        private fun reply(c: String): String {
-            Regex("ATPP(2[A-F])(SV(..)|ON|OFF)").matchEntire(c)?.let { m ->
-                val n = m.groupValues[1]
-                if (m.groupValues[3].isNotEmpty()) memory[n] = m.groupValues[3] else on[n] = c.endsWith("ON")
-                return "OK"
-            }
-            return when {
-                c == "ATI" -> "ELM327 v1.5"
-                c == "ATZ" -> { if (!needsReplug) replug(); special = if (active["2D"] == "04" && active["2C"] == "81") 125 else 500; "ELM327 v1.5" }
-                c == "ATPPS" -> memory.keys.joinToString("  ") { "$it:${memory[it]} ${if (on[it] == true) "N" else "F"}" }
-                c.startsWith("ATPB") -> { if (honest) special = 500 / c.takeLast(2).toInt(16); "OK" }
-                c == "ATSP6" -> { speed = 500; "OK" }
-                c == "ATSPB" || c == "ATTPB" -> { speed = special; "OK" }
-                c == "ATSPC" -> { speed = if (ignoreC) 500 else 50; "OK" }
-                c.startsWith("ATSH") -> { header = c.drop(4); "OK" }
-                c.startsWith("AT") || c.isEmpty() -> "OK"
-                speed == 125 && !onMs -> { disturbed++; "CAN ERROR" }
-                speed == 500 && !onMs -> if (header == "7E0") "410D00" else "NO DATA"
-                speed == 125 && onMs && wired -> if (header == "726") "62F1110102" else "NO DATA"
-                else -> "CAN ERROR"
-            }
+        private fun reply(c: String) = when {
+            c == "ATI" || c == "ATZ" -> "ELM327 v1.5"
+            c.startsWith("ATPB") -> { special = 500 / c.takeLast(2).toInt(16); "OK" }
+            c == "ATSP6" -> { speed = 500; "OK" }
+            c == "ATSPB" -> { speed = special; "OK" }
+            c.startsWith("ATSH") -> { header = c.drop(4); "OK" }
+            c.startsWith("AT") || c.isEmpty() -> "OK"
+            speed == 125 && !onMs -> { disturbed++; "CAN ERROR" }
+            speed == 500 && !onMs -> if (header == "7E0") "410D00" else "NO DATA"
+            speed == 125 && alive -> if (header == "726") "62F1110102" else "NO DATA"
+            else -> "CAN ERROR"
         }
     }
 
-    private fun enterMs(c: Clone, dir: File = tmp.newFolder()): Pair<String, Network> {
+    private fun enterMs(c: Clone): Pair<String, Network> {
         val r = object : Recorder() {
-            override fun onNetworkLive(text: String) { if ("ŞİMDİ" in text && c.flips) c.onMs = true }
+            override fun onNetworkLive(text: String) { if ("ŞİMDİ" in text && c.flips) c.switched = true }
         }
-        val s = ObdSession(dir, { synchronized(r) { it.run() } }, 30, 2_500).apply { listener = r }
+        val s = ObdSession(tmp.newFolder(), { synchronized(r) { it.run() } }, 30, 4_000).apply { listener = r }
         s.connect(c, false)
         until("hazır") { s.state == ObdSession.State.ON }
         s.switchNetwork(Network.MS)
         until("sonuç") { r.net.isNotEmpty() && s.state == ObdSession.State.ON }
         val result = r.net to s.network
+        if (s.network == Network.MS) {
+            s.switchNetwork(Network.HS)
+            until("HS") { s.network == Network.HS && s.state == ObdSession.State.ON }
+        }
+        assertEquals("HS'de USB hatları eski hâlinde", Lines.NORMAL, c.usb)
         s.disconnect(); until("kapanma") { s.state == ObdSession.State.OFF }
         assertEquals(0, c.disturbed)
         return result
     }
 
-    @Test fun `ms durust cihazda dogrudan ayarla acilir`() {
-        val c = Clone(honest = true)
-        val (text, net) = enterMs(c)
+    @Test fun `ms anahtarla acilir`() {
+        val (text, net) = enterMs(Clone())
         assertTrue(text, text.startsWith("MS hattı hazır"))
         assertEquals(Network.MS, net)
-        assertTrue("hafızaya gereksiz yazma", c.sent.none { it.startsWith("ATPP2") })
     }
 
-    @Test fun `hiz ayarini uygulamayan kopyada hafiza yolu calisir`() {
-        val c = Clone(honest = false)
-        val (text, net) = enterMs(c)
-        assertTrue(text, text.startsWith("MS hattı hazır") && "A: " in text && "işlemiyor" in text && "MS F: " in text)
+    @Test fun `ms rts kapaliyken calisan cihazda acilir`() {
+        val (text, net) = enterMs(Clone(msLines = Lines(true, false)))
+        assertTrue(text, text.startsWith("MS hattı hazır") && "DTR1 RTS0 81: 1 mesaj, BCM" in text)
+        assertEquals(Network.MS, net)
+    }
+
+    @Test fun `ms rts rolesiyle anahtarsiz acilir`() {
+        val (text, net) = enterMs(Clone(msLines = Lines(false, false), relay = true))
+        assertTrue(text, text.startsWith("MS hattı hazır") && "DTR1 RTS1: HS duyuluyor" in text)
         assertEquals(Network.MS, net)
     }
 
     @Test fun `anahtar cevrilmezse hs hattina bozuk istek gitmez`() {
-        val (text, net) = enterMs(Clone(honest = true, flips = false))
+        val (text, net) = enterMs(Clone(flips = false))
         assertTrue(text, text.startsWith("Anahtar HS'de kaldı"))
         assertEquals(Network.HS, net)
     }
 
-    @Test fun `basarisiz olursa cihaz hafizasi eski haline doner`() {
-        val c = Clone(honest = false, wired = false)
-        val memory = c.memory.toMap()
-        val (text, net) = enterMs(c)
+    @Test fun `ms sessizse hs ye doner`() {
+        val (text, net) = enterMs(Clone(wired = false))
         assertTrue(text, text.startsWith("MS'de cevap yok") && "CAN ERROR" in text)
         assertEquals(Network.HS, net)
-        assertTrue(c.sent.contains("ATPP2CSV81"))
-        assertEquals(memory, c.memory)
-        assertTrue(c.on.values.none { it })
-    }
-
-    @Test fun `hafiza sokup takinca isleyen kopya ikinci denemede acilir`() {
-        val c = Clone(honest = false).apply { needsReplug = true; ignoreC = true }
-        val dir = tmp.newFolder()
-        val memory = c.memory.toMap()
-        val (first, net) = enterMs(c, dir)
-        assertTrue(first, first.startsWith("Cihazı söküp tak"))
-        assertEquals(Network.HS, net)
-        c.replug()
-        assertTrue(enterMs(c, dir).first.startsWith("MS hattı hazır"))
-
-        // Söküp takmak da işe yaramazsa ilk değerler geri gelir.
-        val stuck = Clone(honest = false).apply { needsReplug = true; ignoreC = true }
-        val dir2 = tmp.newFolder()
-        enterMs(stuck, dir2)
-        assertTrue(enterMs(stuck, dir2).first.startsWith("Cihaz MS hızına geçmiyor"))
-        assertEquals(memory, stuck.memory)
-        assertTrue(stuck.on.values.none { it })
     }
 
     @Test fun `cikis kontrolu yalnizca bcm icin`() {

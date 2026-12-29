@@ -17,24 +17,14 @@ sealed class Reply {
 data class Module(val name: String, val address: Int)
 
 /**
- * 125 kbit/s'yi ayarlamanın yolları. Kopya cihazlar bazılarına OK deyip uygulamıyor; hangisinin
- * işlediği HS hattında dinlenerek ölçülür. 81: 11 bit, ISO 15765 biçimi; 04: 500/4 = 125 kbit/s.
+ * MS hattına ulaşmanın denenen yolları: USB hatları ve protokol ayarı. 04: 500/4 = 125 kbit/s;
+ * 81: 11 bit, ISO 15765, sabit 8 bayt; C1: aynısı, değişken boy.
  */
-enum class MsSetup(val title: String, val protocol: List<String>, val stored: Boolean = false) {
-    DIRECT("A", listOf("ATPB8104", "ATSPB")),
-    SWAPPED("B", listOf("ATSPB", "ATPB8104", "ATPC")),
-    AGAIN("C", listOf("ATSPB", "ATPB8104", "ATSPB")),
-    TRIED("D", listOf("ATPB8104", "ATTPB")),
-    VARIABLE("E", listOf("ATPBC104", "ATSPB")),
-    // Ayar cihazın hafızasından okunur; önce Elm327.writeStored(WANTED) gerekir.
-    STORED("F", listOf("ATSPB"), true),
-    STORED_TRIED("G", listOf("ATTPB"), true),
-    STORED_C("H", listOf("ATSPC"), true);
+data class MsSetup(val lines: Lines, val format: String) {
+    val protocol get() = listOf("ATPB${format}04", "ATSPB")
+    override fun toString() = "$lines $format"
 
-    companion object {
-        /** ELMConfig/FF2 rehberlerindeki 2A, 2C, 2D değerleri; 2E/2F aynısının protokol C'si. */
-        val WANTED = mapOf("2A" to "38 N", "2C" to "81 N", "2D" to "04 N", "2E" to "81 N", "2F" to "04 N")
-    }
+    companion object { val FORMATS = listOf("81", "C1") }
 }
 
 /**
@@ -137,34 +127,39 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         val all = lines(text.toString().replace(">", ""))
         val frames = all.map { it.replace(" ", "") }.filter { it.length >= 5 && HEX.matches(it) }
         val traffic = Traffic(frames.size, frames.map { it.take(3) }.toSortedSet(), all.firstOrNull { "ERROR" in it || "FULL" in it || "UNABLE" in it }, replies)
-        log("DİNLEME ${protocol.joinToString("+")}: ${frames.size} mesaj, cevap: $replies, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
+        log("DİNLEME $lines ${protocol.joinToString("+")}: ${frames.size} mesaj, cevap: $replies, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}, ham: ${all.take(4).joinToString(" | ").filter { it in ' '..'~' }}")
         for (c in listOf("ATH0", "ATCAF1")) at(c)
         return traffic
     }
 
-    /** Cihazın kendi hafızasındaki CAN ayarları: numara -> "değer N/F" (N açık, F kapalı). */
-    fun readStored(): Map<String, String> {
-        val all = at("ATPPS", 4000)
-        return MsSetup.WANTED.keys.mapNotNull { n ->
-            Regex("$n:\\s*([0-9A-F]{2})\\s*([NF])").find(all)?.destructured?.let { (v, on) -> n to "$v $on" }
-        }.toMap()
+    /** Cihazın hafızasındaki ayarları yalnızca kayda geçirir. */
+    fun logStored() { at("ATPPS", 4000) }
+
+    /** USB hatlarını değiştirir; röleye ve olası yeniden başlamaya zaman tanır. */
+    fun setLines(lines: Lines) {
+        if (lines == this.lines) return
+        runCatching { transport.setLines(lines) }.onFailure { log("$lines ayarlanamadı: ${it.message}") }
+        this.lines = lines
+        Thread.sleep(300)
+        exchange("", 400)
     }
 
-    /** OBD cihazının (aracın değil) hafızasına yazar; [reset] sonrasında geçerli olur. */
-    fun writeStored(values: Map<String, String>) {
-        for ((n, v) in values) {
-            at("ATPP${n}SV${v.take(2)}")
-            at("ATPP$n" + if (v.endsWith("N")) "ON" else "OFF")
-        }
-    }
+    private var lines = Lines.NORMAL
 
     /** MS hattı için kullanılacak ayar; [ObdSession] çalışanı bulup buraya yazar. */
-    var msSetup = MsSetup.DIRECT
+    var msSetup = MsSetup(Lines.NORMAL, MsSetup.FORMATS.first())
 
     /** Hattı seçer. Cihazın üzerindeki anahtarı kullanıcı çevirmelidir. */
     fun use(network: Network) {
         target = null
+        setLines(if (network == Network.HS) Lines.NORMAL else msSetup.lines)
         for (c in if (network == Network.HS) HS_PROTOCOL else msSetup.protocol) at(c)
+    }
+
+    /** HS protokolünü USB hatlarına dokunmadan açar. */
+    fun openHs() {
+        target = null
+        for (c in HS_PROTOCOL) at(c)
     }
 
     fun voltage(): Double? = at("ATRV").let { Regex("""\d+\.\d+""").find(it)?.value?.toDoubleOrNull() }

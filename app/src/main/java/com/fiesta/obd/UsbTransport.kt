@@ -31,7 +31,7 @@ class UsbTransport(private val manager: UsbManager, private val driver: UsbSeria
             p.open(connection)
             setBaud(baudRates.first(), p)
             // Bazı çipler bu hatları desteklemez; ELM327 için şart değil.
-            runCatching { p.dtr = true; p.rts = true }
+            runCatching { setLines(Lines.NORMAL, p) }
         } catch (e: Exception) {
             runCatching { p.close() }
             runCatching { connection.close() }
@@ -48,6 +48,13 @@ class UsbTransport(private val manager: UsbManager, private val driver: UsbSeria
         } catch (e: RuntimeException) { // desteklenmeyen hız
             throw IOException("$baud hızı desteklenmiyor", e)
         }
+    }
+
+    override fun setLines(lines: Lines) = setLines(lines, requirePort())
+
+    private fun setLines(lines: Lines, p: UsbSerialPort) {
+        p.dtr = lines.dtr
+        p.rts = lines.rts
     }
 
     override fun write(data: ByteArray) = requirePort().write(data, 1000)
