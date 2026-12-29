@@ -15,8 +15,16 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
     private val started = System.nanoTime()
     private var header = 0x7DF
     private var pending = ""
-    private var network = Network.HS
-    private var speed = ""
+    private var speed = 500
+    private var special = 125
+
+    /** Cihazın üzerindeki anahtar. */
+    var switchOnMs = false
+    private val network get() = when {
+        speed == 500 && !switchOnMs -> Network.HS
+        speed == 125 && switchOnMs -> Network.MS
+        else -> null
+    }
 
     override fun open() = Unit
     override fun setBaud(baud: Int) = Unit
@@ -25,7 +33,7 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
     override fun write(data: ByteArray) {
         val c = String(data, Charsets.US_ASCII).trim().uppercase()
         // Dinleme, bir sonraki karaktere kadar '>' göstermeden sürer.
-        pending += if (c == "ATMA") (if (speed == "04") "2F0 01 02 03\r433 00 10\r2F0 01 02 04\r" else "") else answer(c) + "\r\r>"
+        pending += if (c == "ATMA") traffic() else answer(c) + "\r\r>"
     }
 
     override fun read(timeoutMs: Int): ByteArray {
@@ -38,9 +46,10 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         c == "ATI" -> "ELM327 v1.5"
         c == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.1 + 0.2 * wave(9.0))
         c.startsWith("ATSH") -> { header = c.drop(4).toInt(16); "OK" }
-        c.startsWith("ATPB") -> { speed = c.takeLast(2); "OK" }
-        c == "ATSP6" -> { network = Network.HS; "OK" }
-        c == "ATSPB" -> { network = Network.MS; "OK" }
+        c == "ATZ" -> { special = 125; "ELM327 v1.5" }
+        c.startsWith("ATPB") -> { special = 500 / c.takeLast(2).toInt(16); "OK" }
+        c == "ATSP6" -> { speed = 500; "OK" }
+        c == "ATSPB" -> { speed = special; "OK" }
         c.startsWith("AT") -> "OK"
         c.length % 2 == 1 -> answer(c.dropLast(1)) // sondaki "tek cevap bekle" basamağı
         // Gerçek araçta görüldüğü gibi: BCM yalnızca MS hattında.
@@ -48,6 +57,12 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         network == Network.MS && header == 0x726 -> body(c)
         network == Network.HS && header in setOf(0x720, 0x730, 0x760) -> "7F${c.take(2)}31"
         else -> "NO DATA"
+    }
+
+    private fun traffic() = when (network) {
+        Network.HS -> "201 0C 80 00\r420 58 00\r"
+        Network.MS -> "2F0 01 02 03\r433 00 10\r"
+        null -> ""
     }
 
     private fun engine(c: String): String {

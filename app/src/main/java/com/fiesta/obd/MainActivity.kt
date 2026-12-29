@@ -112,7 +112,7 @@ class MainActivity : Activity(), ObdSession.Listener {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        session = ObdSession(filesDir) { main.post(it) }
+        session = ObdSession(filesDir, { main.post(it) })
         session.listener = this
         recordCrashes()
         setContentView(buildUi())
@@ -208,11 +208,14 @@ class MainActivity : Activity(), ObdSession.Listener {
     private fun changeNetwork() {
         val target = if (session.network == Network.HS) Network.MS else Network.HS
         if (target == Network.MS && !session.demo && !gpsAllowed()) return
-        val extra = if (target == Network.MS) "\n\nMS'de motor verisi gelmez, göstergeler boş kalır. Aracın durduğu GPS ile kontrol edilir." else ""
+        val extra = "\n\nMS'de motor verisi gelmez, göstergeler boş kalır. Aracın durduğu GPS ile kontrol edilir."
         AlertDialog.Builder(this)
             .setTitle("${target.title} ağına geç")
-            .setMessage("Araç park hâlinde olsun. OBD cihazının yanındaki anahtarı ${target.title} konumuna al, sonra \"Aldım\"a bas.$extra")
-            .setPositiveButton("Aldım") { _, _ ->
+            .setMessage(
+                if (target == Network.MS) "Araç park hâlinde, kontak açık olsun.\n\nCihazın anahtarı ŞİMDİLİK HS'DE KALSIN. Başla'ya bas; uygulama söyleyince anahtarı MS'ye al.$extra"
+                else "OBD cihazının anahtarını HS konumuna al, sonra \"Aldım\"a bas."
+            )
+            .setPositiveButton(if (target == Network.MS) "Başla" else "Aldım") { _, _ ->
                 if (target == Network.MS) startGps() else stopGps()
                 session.switchNetwork(target)
             }
@@ -275,6 +278,7 @@ class MainActivity : Activity(), ObdSession.Listener {
         quickButton.setOn(on)
         fullButton.setOn(on)
         stopButton.setOn(state == ObdSession.State.BUSY)
+        if (off) closeLive()
         if (off) { gauges.values.forEach { it.value.value = null }; extrasText.visibility = View.GONE; stopGps() }
     }
 
@@ -295,7 +299,21 @@ class MainActivity : Activity(), ObdSession.Listener {
         if (pages[LOG].visibility == View.VISIBLE) logText.text = session.log.tail()
     }
 
+    private var liveDialog: AlertDialog? = null
+
+    override fun onNetworkLive(text: String) {
+        val d = liveDialog ?: AlertDialog.Builder(this).setTitle("MS ağına geçiliyor").setMessage(text).setCancelable(false)
+            .setNegativeButton("Durdur") { _, _ -> session.stopAll() }.show().also { liveDialog = it }
+        d.setMessage(text)
+    }
+
+    private fun closeLive() {
+        liveDialog?.dismiss()
+        liveDialog = null
+    }
+
     override fun onNetwork(title: String, text: String) {
+        closeLive()
         lightStatus.text = title
         scanStatus.text = title
         AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Tamam", null).show()
@@ -625,7 +643,7 @@ class MainActivity : Activity(), ObdSession.Listener {
 
     private companion object {
         const val LOG = 4
-        const val LIGHT_HELP = "1.  Üstteki \"Ağ\" düğmesiyle MS'ye geç, cihazın anahtarını da MS yap.\n2.  \"Işıkları bul\"a bas ve bekle.\n3.  Çıkan numaraları tek tek dene, ne yandığını seç.\n4.  Adını verdiklerin düğme olur, şovlar da onları kullanır."
+        const val LIGHT_HELP = "1.  Üstteki \"Ağ\" düğmesiyle MS'ye geç; uygulama söyleyince cihazın anahtarını MS yap.\n2.  \"Işıkları bul\"a bas ve bekle.\n3.  Çıkan numaraları tek tek dene, ne yandığını seç.\n4.  Adını verdiklerin düğme olur, şovlar da onları kullanır."
         const val PERMISSION = "com.fiesta.obd.USB_PERMISSION"
         const val EXPORT_NAME = "fiesta-obd-kayit.txt"
         const val DEMO_TEXT = "DEMO: değerler uydurma, araçla bağlantı yok."

@@ -5,7 +5,12 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /** Tüm OBD trafiğini tek iş parçacığında yürütür, sonuçları [ui] üzerinden bildirir. */
-class ObdSession(private val dir: File, private val ui: Executor) {
+class ObdSession(
+    private val dir: File,
+    private val ui: Executor,
+    private val listenMs: Long = 1_000,
+    private val msSearchMs: Long = 75_000,
+) {
     /** BUSY: tarama/okuma sürüyor. LIGHTS: ışıklar uygulamanın kontrolünde. */
     enum class State { OFF, CONNECTING, ON, BUSY, LIGHTS }
 
@@ -14,6 +19,8 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         fun onLive(values: Map<Metric, Double>)
         fun onCodes(text: String)
         /** Ağ değişiminin sonucu; kullanıcıya olduğu gibi gösterilir. */
+        /** MS'ye geçerken anlık durum. */
+        fun onNetworkLive(text: String)
         fun onNetwork(title: String, text: String)
         fun onScan(progress: BcmScanner.Progress)
         fun onScanEnd(text: String)
@@ -76,7 +83,7 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         worker.execute {
             guarded {
                 transport = t
-                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.4, ${t.name}")
+                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.5, ${t.name}")
                 val e = Elm327(t, log::add)
                 val version = e.connect { closing }
                 elm = e
@@ -101,34 +108,93 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         supported = emptySet()
         values.clear()
         if (target == Network.MS) enterMs(e) else {
+            (transport as? DemoTransport)?.switchOnMs = false
+            e.reset()
             e.use(Network.HS)
             network = Network.HS
         }
     }
 
-    /** Önce dinler, sonra BCM'yi dener; ne bulduğunu açıkça söyler. */
+    /**
+     * Kullanıcı anahtarı çevirirken hattı izler; anahtar HS'den ayrılınca BCM'ye her ayarla sorar.
+     * HS trafiği görüldüğü sürece 125 kbit/s ile hiçbir şey gönderilmez.
+     */
     private fun enterMs(e: Elm327) {
-        val ms = e.listen(125, LISTEN_MS)
-        val hs = if (ms.count == 0) e.listen(500, LISTEN_MS) else null
-        val found = "125 kbit/s: ${ms.count} mesaj" + (ms.problem?.let { " ($it)" } ?: "") +
-            (hs?.let { "\n500 kbit/s: ${it.count} mesaj" + (it.problem?.let { p -> " ($p)" } ?: "") } ?: "")
-        if (hs != null && hs.count > 0) {
+        live("Hazırlanıyor. Anahtar şimdilik HS'de kalsın…")
+        // Doğru çalıştığını bildiğimiz hatta cihazın dinleme ve hız ayarını ölç.
+        fun measure(protocol: List<String>): Elm327.Traffic { e.reset(); return e.listen(protocol, listenMs) }
+        val normal = measure(Elm327.HS_PROTOCOL).count
+        val lines = mutableListOf("HS ölçümü: normal $normal")
+        if (normal > 0) lines[0] += ", özel 500: ${measure(listOf("ATPB8101", "ATSPB")).count}, özel 125: ${measure(MsSetup.DIRECT.protocol).count}"
+
+        fun switchOnHs(): Boolean {
+            if (normal > 0) return measure(Elm327.HS_PROTOCOL).count > 0
+            e.reset()
             e.use(Network.HS)
-            network = Network.HS
-            report("Anahtar hâlâ HS'de", "Hatta HS trafiği var. Cihazın anahtarını sonuna kadar diğer tarafa it, sonra yeniden \"Ağ\" düğmesine bas.\n\n$found")
+            e.select(Modules.PCM)
+            return e.request(0x01, Metric.SPEED.pid) is Reply.Data
+        }
+
+        (transport as? DemoTransport)?.switchOnMs = true
+        live("ŞİMDİ cihazın anahtarını MS'ye al ve bekle…")
+        val stored = e.readStored()
+        log.add("Cihaz hafızası: $stored")
+        val wanted = Elm327.Stored("81", true, "04", true)
+        var wrote = false
+        val results = linkedMapOf<MsSetup, String>()
+        var hsSeen = false
+        var alive = false
+        val end = System.nanoTime() + msSearchMs * 1_000_000
+        search@ while (System.nanoTime() < end && !stopping() && !alive) {
+            for (setup in MsSetup.entries) {
+                if (stopping()) break@search
+                hsSeen = switchOnHs()
+                if (hsSeen) { live("Anahtar hâlâ HS'de görünüyor. MS'ye sonuna kadar it…"); break }
+                // Okunamayan hafızaya yazma: eski hâline döndüremeyiz.
+                if (setup == MsSetup.STORED && stored == null) { results[setup] = "cihaz desteklemiyor"; continue }
+                if (setup == MsSetup.STORED && !wrote && stored != wanted) { e.writeStored(wanted); wrote = true }
+                e.reset()
+                val heard = e.listen(setup.protocol, listenMs)
+                e.msSetup = setup
+                e.use(Network.MS)
+                e.select(Modules.BCM)
+                var r: Reply = Reply.Failure("")
+                for (i in 1..3) { r = e.request(0x22, 0xF1, 0x11); if (r !is Reply.Failure) break }
+                val answer = (r as? Reply.Failure)?.reason ?: "BCM CEVAP VERDİ"
+                results[setup] = "${heard.count} mesaj, $answer"
+                live("Anahtar MS'de. Deneniyor: ${setup.title}: ${results[setup]}")
+                if (r !is Reply.Failure) {
+                    network = Network.MS
+                    report("MS hattı hazır", "BCM bulundu. Şimdi Işıklar > Işıkları bul.\n\n" + summary(lines, results))
+                    return
+                }
+                // NO DATA: mesajı hatta biri aldı, yani hat çalışıyor ama bu adreste kimse yok.
+                if (heard.count > 0 && r == Reply.Failure("NO DATA")) { alive = true; break }
+            }
+        }
+
+        if (alive) {
+            network = Network.MS
+            report("MS hattı canlı", "MS hattı çalışıyor ama BCM bilinen adreste değil. BCM tarama > Hızlı tarama'yı çalıştır, bütün adresleri arasın.\n\n" + summary(lines, results))
             return
         }
-        e.use(Network.MS)
-        network = Network.MS
-        e.select(Modules.BCM)
-        val r = e.request(0x22, 0xF1, 0x11)
-        val answer = if (r is Reply.Failure) "BCM (726): cevap yok (${r.reason})" else "BCM (726): VAR"
-        val advice = when {
-            r !is Reply.Failure -> "BCM bulundu. Şimdi Işıklar > Işıkları bul."
-            ms.count > 0 -> "MS hattı çalışıyor ama BCM bilinen adreste değil. BCM tarama > Hızlı tarama'yı çalıştır, bütün adresleri arasın."
-            else -> "MS hattında hiç trafik yok. Kontak açık mı bak, anahtarı bir kez HS'ye bir kez MS'ye it, OBD ucunu iyice bastır ve yeniden dene."
-        }
-        report(if (r !is Reply.Failure) "MS hattı hazır" else if (ms.count > 0) "MS hattı canlı" else "MS hattı sessiz", "$advice\n\n$found\n$answer")
+        if (wrote) e.writeStored(stored!!) // işe yaramadı: cihazı bulduğumuz gibi bırak
+        e.reset()
+        e.use(Network.HS)
+        network = Network.HS
+        (transport as? DemoTransport)?.switchOnMs = false
+        report(
+            when { stopping() -> "Durduruldu"; hsSeen -> "Anahtar HS'de kaldı"; else -> "MS'de cevap yok" },
+            "Uygulama HS ağına döndü, cihazın anahtarını da HS'ye al.\n\n" + summary(lines, results),
+        )
+    }
+
+    private fun summary(lines: List<String>, results: Map<MsSetup, String>) =
+        (lines + results.map { (s, r) -> "${s.title}: $r" }).joinToString("\n")
+
+    private fun live(text: String) {
+        log.add(text)
+        post { listener?.onNetworkLive(text) }
     }
 
     private fun report(title: String, text: String) {
@@ -447,6 +513,5 @@ class ObdSession(private val dir: File, private val ui: Executor) {
 
     private companion object {
         const val MANUAL_MAX_MS = 180_000L
-        const val LISTEN_MS = 2_000L
     }
 }

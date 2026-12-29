@@ -16,6 +16,15 @@ sealed class Reply {
 /** Bir modülün teşhis adresi. Ford'da cevap adresi istek adresi + 8'dir. */
 data class Module(val name: String, val address: Int)
 
+/** 125 kbit/s'yi ayarlamanın yolları. Kopya cihazlar bazılarına OK deyip uygulamayabiliyor. */
+enum class MsSetup(val title: String, val protocol: List<String>) {
+    /** 11 bit, ISO 15765 biçimi, 500/4 = 125 kbit/s */
+    DIRECT("doğrudan", listOf("ATPB8104", "ATSPB")),
+    VARIABLE("doğrudan, değişken boy", listOf("ATPBC104", "ATSPB")),
+    /** Aynı ayar cihazın hafızasından okunur; önce [Elm327.writeStored] gerekir. */
+    STORED("hafızadan", listOf("ATSPB")),
+}
+
 /**
  * ELM327 komut katmanı.
  *
@@ -87,40 +96,65 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
     /** Hatta kendiliğinden akan mesajlar. */
     data class Traffic(val count: Int, val ids: Set<String>, val problem: String?)
 
-    /**
-     * Hattı [kbps] hızında yalnızca dinler, hiçbir şey göndermez. Yanlış hızda istek göndermek hattı
-     * bozabileceği için önce bununla bakılır. Sonrasında [use] çağrılmalıdır.
-     */
-    fun listen(kbps: Int, forMs: Long): Traffic {
+    /** Cihazı baştan başlatır; CAN hatasından sonra takılı kalan kopyaları da toparlar. */
+    fun reset() {
         target = null
+        fastMisses = 0
+        if (exchange("ATZ", 4000) == null && exchange("ATZ", 4000) == null) throw IOException("OBD cihazı sıfırlandıktan sonra cevap vermedi. USB'yi çıkarıp tak.")
         setup()
-        for (c in listOf("ATH1", "ATCAF0", "ATCSM1", "ATPB81%02X".format(500 / kbps), "ATSPB")) at(c)
-        transport.write("ATMA\r".toByteArray())
+    }
+
+    /**
+     * [protocol] ayarıyla hattı yalnızca dinler, araca hiçbir şey göndermez. Dinleme hatayla
+     * kesilirse süre dolana kadar yeniden başlatılır. Sonrasında [reset] ya da [use] çağrılmalıdır.
+     */
+    fun listen(protocol: List<String>, forMs: Long): Traffic {
+        target = null
+        for (c in listOf("ATH1", "ATCAF0") + protocol) at(c)
         val text = StringBuilder()
         val end = System.nanoTime() + forMs * 1_000_000
-        while (System.nanoTime() < end && '>' !in text) for (b in transport.read(200)) text.append(b.u().toChar())
-        // Herhangi bir karakter dinlemeyi bitirir.
-        if ('>' !in text) exchange("", 1500)
+        while (System.nanoTime() < end) {
+            transport.write("ATMA\r".toByteArray())
+            val part = StringBuilder()
+            while (System.nanoTime() < end && '>' !in part) for (b in transport.read(200)) part.append(b.u().toChar())
+            // Herhangi bir karakter dinlemeyi bitirir.
+            if ('>' !in part) exchange("", 1500)
+            text.append(part).append('\r')
+        }
         val all = lines(text.toString().replace(">", ""))
         val frames = all.map { it.replace(" ", "") }.filter { it.length >= 5 && HEX.matches(it) }
         val traffic = Traffic(frames.size, frames.map { it.take(3) }.toSortedSet(), all.firstOrNull { "ERROR" in it || "FULL" in it || "UNABLE" in it })
-        log("DİNLEME $kbps kbit/s: ${frames.size} mesaj, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
-        setup()
+        log("DİNLEME ${protocol.joinToString("+")}: ${frames.size} mesaj, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
+        for (c in listOf("ATH0", "ATCAF1")) at(c)
         return traffic
     }
+
+    /** Protokol B ayarları cihazın hafızasında saklanır: 2C biçim, 2D hız. Değer ve açık/kapalı. */
+    data class Stored(val format: String, val formatOn: Boolean, val speed: String, val speedOn: Boolean)
+
+    fun readStored(): Stored? {
+        val all = at("ATPPS")
+        fun find(n: String) = Regex("$n:\\s*([0-9A-F]{2})\\s*([NF])").find(all)?.destructured
+        val (f, fOn) = find("2C") ?: return null
+        val (s, sOn) = find("2D") ?: return null
+        return Stored(f, fOn == "N", s, sOn == "N")
+    }
+
+    /** OBD cihazının (aracın değil) hafızasına yazar; [reset] sonrasında geçerli olur. */
+    fun writeStored(s: Stored) {
+        at("ATPP2CSV${s.format}")
+        at(if (s.formatOn) "ATPP2CON" else "ATPP2COFF")
+        at("ATPP2DSV${s.speed}")
+        at(if (s.speedOn) "ATPP2DON" else "ATPP2DOFF")
+    }
+
+    /** MS hattı için kullanılacak ayar; [ObdSession] çalışanı bulup buraya yazar. */
+    var msSetup = MsSetup.DIRECT
 
     /** Hattı seçer. Cihazın üzerindeki anahtarı kullanıcı çevirmelidir. */
     fun use(network: Network) {
         target = null
-        when (network) {
-            Network.HS -> at("ATSP6") // 11 bit, 500 kbit/s
-            Network.MS -> {
-                // Kullanıcı protokolü B: 11 bit, ISO 15765 biçimi, 500/4 = 125 kbit/s
-                at("ATPC")
-                if (!at("ATPB8104").contains("OK")) throw IOException("Bu OBD cihazı MS hattı ayarını (ATPB) desteklemiyor")
-                at("ATSPB")
-            }
-        }
+        for (c in if (network == Network.HS) HS_PROTOCOL else msSetup.protocol) at(c)
     }
 
     fun voltage(): Double? = at("ATRV").let { Regex("""\d+\.\d+""").find(it)?.value?.toDoubleOrNull() }
@@ -211,6 +245,9 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
     companion object {
         /** 01 canlı veri, 03/07 arıza kodu, 19 modül arıza kodu, 22 veri okuma. */
         val READ_ONLY_SERVICES = setOf(0x01, 0x03, 0x07, 0x19, 0x22)
+
+        /** 11 bit, 500 kbit/s */
+        val HS_PROTOCOL = listOf("ATSP6")
 
         private val FAST_SERVICES = setOf(0x01, 0x2F)
 

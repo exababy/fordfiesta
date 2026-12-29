@@ -105,7 +105,7 @@ class CoreTest {
 
     @Test fun `demo hizli tarama`() {
         val lines = mutableListOf<String>()
-        scanner(DemoTransport(0, moving = false), lines).quick()
+        scanner(DemoTransport(0, moving = false).apply { switchOnMs = true }, lines).quick()
         assertTrue(lines.contains("Gövde (BCM): VAR"))
         assertTrue(lines.contains("Klima (HVAC): cevap yok (NO DATA)"))
         assertTrue(lines.contains("Motor (PCM): cevap yok (NO DATA)"))
@@ -120,7 +120,7 @@ class CoreTest {
     }
 
     @Test fun `tarama sasi numarasini istemez ve sadece okur`() {
-        val demo = DemoTransport(0, moving = false)
+        val demo = DemoTransport(0, moving = false).apply { switchOnMs = true }
         val sent = mutableListOf<String>()
         val spy = object : Transport by demo {
             override fun write(data: ByteArray) { sent += String(data).trim(); demo.write(data) }
@@ -135,7 +135,7 @@ class CoreTest {
         var n = 0
         var point = -1
         assertThrows(BcmScanner.Stopped::class.java) {
-            scanner(DemoTransport(0, moving = false), mutableListOf(), cancelled = { n++ >= 250 }).full(0x1000) { point = it }
+            scanner(DemoTransport(0, moving = false).apply { switchOnMs = true }, mutableListOf(), cancelled = { n++ >= 250 }).full(0x1000) { point = it }
         }
         assertEquals(0x1000 + 250, point)
 
@@ -144,7 +144,7 @@ class CoreTest {
         assertEquals(0x2000, point)
     }
 
-    private class Recorder : ObdSession.Listener {
+    private open class Recorder : ObdSession.Listener {
         @Volatile var live: Map<Metric, Double> = emptyMap()
         @Volatile var codes = ""
         @Volatile var scanEnd = ""
@@ -152,6 +152,7 @@ class CoreTest {
         override fun onLive(values: Map<Metric, Double>) { live = values }
         override fun onCodes(text: String) { codes = text }
         @Volatile var net = ""
+        override fun onNetworkLive(text: String) = Unit
         override fun onNetwork(title: String, text: String) { net = "$title|$text" }
         override fun onScan(progress: BcmScanner.Progress) = Unit
         override fun onScanEnd(text: String) { scanEnd = text }
@@ -172,7 +173,7 @@ class CoreTest {
 
     @Test fun `oturum bastan sona ve yeniden baglanma`() {
         val r = Recorder()
-        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        val s = ObdSession(tmp.root, { synchronized(r) { it.run() } }, 50, 3_000).apply { listener = r }
         repeat(2) {
             r.live = emptyMap(); r.codes = ""; r.scanEnd = ""
             s.connect(DemoTransport(0), true)
@@ -200,7 +201,7 @@ class CoreTest {
         val t = object : Transport by demo {
             override fun write(data: ByteArray) { if (pulled) throw IOException("USB çekildi"); demo.write(data) }
         }
-        val s = ObdSession(tmp.root) { it.run() }.apply { listener = r }
+        val s = ObdSession(tmp.root, { it.run() }).apply { listener = r }
         s.connect(t, false)
         until("canlı veri") { r.live.isNotEmpty() }
         pulled = true
@@ -214,62 +215,100 @@ class CoreTest {
         override fun write(data: ByteArray) { sent += String(data).trim(); demo.write(data) }
     }
 
-    @Test fun `ms hatti ve cihaz destegi`() {
-        val spy = Spy()
-        Elm327(spy) {}.apply { connect(); use(Network.MS) }
-        assertEquals(listOf("ATPB8104", "ATSPB"), spy.sent.takeLast(2))
-        val old = ScriptTransport { c, _ -> if (c == "ATI") "ELM327 v1.2" else if (c.startsWith("ATPB")) "?" else "OK" }
-        val elm = Elm327(old) {}.also { it.connect() }
-        assertThrows(IOException::class.java) { elm.use(Network.MS) }
+    /**
+     * Anahtarı kullanıcı çeviren sahte cihaz. [honest] değilse ATPB'ye OK der ama hızı değiştirmez;
+     * yalnızca hafızadaki ayar işler. [flips]: uygulama isteyince anahtar MS'ye geçer.
+     */
+    private inner class Clone(val honest: Boolean, val flips: Boolean = true, val wired: Boolean = true) : Transport {
+        override val name = "kopya"
+        override val baudRates = listOf(38400)
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        @Volatile var onMs = false
+        val memory = mutableMapOf("2C" to "E0", "2D" to "04")
+        val on = mutableMapOf("2C" to false, "2D" to false)
+        private var active = mapOf<String, String>()
+        private var special = 500
+        private var speed = 500
+        private var header = ""
+        private var out = ""
+        /** 125 kbit/s ile HS hattına gönderilen istek sayısı; hep sıfır kalmalı. */
+        @Volatile var disturbed = 0
+        override fun open() = Unit
+        override fun setBaud(baud: Int) = Unit
+        override fun close() = Unit
+        override fun read(timeoutMs: Int): ByteArray { if (out.isEmpty()) Thread.sleep(2); return out.toByteArray().also { out = "" } }
+        override fun write(data: ByteArray) {
+            val c = String(data).trim(); sent += c
+            if (c == "ATMA") { if (speed == 500 && !onMs) out += "2010C8000\r"; if (speed == 125 && onMs && wired) out += "2F0010203\r"; return }
+            out += reply(c) + "\r\r>"
+        }
+        private fun reply(c: String): String {
+            Regex("ATPP(2C|2D)(SV(..)|ON|OFF)").matchEntire(c)?.let { m ->
+                val n = m.groupValues[1]
+                if (m.groupValues[3].isNotEmpty()) memory[n] = m.groupValues[3] else on[n] = c.endsWith("ON")
+                return "OK"
+            }
+            return when {
+                c == "ATI" -> "ELM327 v1.5"
+                c == "ATZ" -> { active = memory.filterKeys { on[it] == true }; special = if (active["2D"] == "04" && active["2C"] == "81") 125 else 500; "ELM327 v1.5" }
+                c == "ATPPS" -> memory.keys.joinToString("  ") { "$it:${memory[it]} ${if (on[it] == true) "N" else "F"}" }
+                c.startsWith("ATPB") -> { if (honest) special = 500 / c.takeLast(2).toInt(16); "OK" }
+                c == "ATSP6" -> { speed = 500; "OK" }
+                c == "ATSPB" -> { speed = special; "OK" }
+                c.startsWith("ATSH") -> { header = c.drop(4); "OK" }
+                c.startsWith("AT") || c.isEmpty() -> "OK"
+                speed == 125 && !onMs -> { disturbed++; "CAN ERROR" }
+                speed == 500 && !onMs -> if (header == "7E0") "410D00" else "NO DATA"
+                speed == 125 && onMs && wired -> if (header == "726") "62F1110102" else "NO DATA"
+                else -> "CAN ERROR"
+            }
+        }
     }
 
-    /** [traffic]: hız böleni -> dinlemede görünen satırlar. BCM [bcm] ise cevap verir. */
-    private fun enterMs(traffic: Map<String, String>, bcm: Boolean): Triple<String, Network, List<String>> {
-        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
-        val demo = DemoTransport(0)
-        var div = ""
-        var out = ""
-        val t = object : Transport by demo {
-            override fun write(data: ByteArray) {
-                val c = String(data).trim(); sent += c
-                if (c.startsWith("ATPB")) div = c.takeLast(2)
-                when {
-                    c == "ATMA" -> out += traffic[div].orEmpty()
-                    c.startsWith("22") && !bcm -> out += "CAN ERROR\r\r>"
-                    else -> demo.write(data)
-                }
-            }
-            override fun read(timeoutMs: Int) = if (out.isEmpty()) demo.read(timeoutMs) else out.toByteArray().also { out = "" }
+    private fun enterMs(c: Clone): Pair<String, Network> {
+        val r = object : Recorder() {
+            override fun onNetworkLive(text: String) { if (text.startsWith("ŞİMDİ") && c.flips) c.onMs = true }
         }
-        val r = Recorder()
-        val s = ObdSession(tmp.newFolder()) { synchronized(r) { it.run() } }.apply { listener = r }
-        s.connect(t, false)
+        val s = ObdSession(tmp.newFolder(), { synchronized(r) { it.run() } }, 30, 2_500).apply { listener = r }
+        s.connect(c, false)
         until("hazır") { s.state == ObdSession.State.ON }
-        sent.clear()
         s.switchNetwork(Network.MS)
         until("sonuç") { r.net.isNotEmpty() && s.state == ObdSession.State.ON }
-        val net = s.network
-        val log = sent.toList()
+        val result = r.net to s.network
         s.disconnect(); until("kapanma") { s.state == ObdSession.State.OFF }
-        return Triple(r.net, net, log)
+        assertEquals(0, c.disturbed)
+        return result
     }
 
-    @Test fun `ms gecisi dogru teshis koyar`() {
-        val ok = enterMs(mapOf("04" to "2F00102\r433001122\r"), true)
-        assertTrue(ok.first, ok.first.startsWith("MS hattı hazır") && "2 mesaj" in ok.first)
-        assertEquals(Network.MS, ok.second)
+    @Test fun `ms durust cihazda dogrudan ayarla acilir`() {
+        val c = Clone(honest = true)
+        val (text, net) = enterMs(c)
+        assertTrue(text, text.startsWith("MS hattı hazır"))
+        assertEquals(Network.MS, net)
+        assertTrue("hafızaya gereksiz yazma", c.sent.none { it.startsWith("ATPP2") })
+    }
 
-        val alive = enterMs(mapOf("04" to "2F00102\rBUFFER FULL\r\r>"), false)
-        assertTrue(alive.first, alive.first.startsWith("MS hattı canlı"))
+    @Test fun `hiz ayarini uygulamayan kopyada hafiza yolu calisir`() {
+        val c = Clone(honest = false)
+        val (text, net) = enterMs(c)
+        assertTrue(text, text.startsWith("MS hattı hazır") && "hafızadan: " in text)
+        assertEquals(Network.MS, net)
+    }
 
-        val silent = enterMs(emptyMap(), false)
-        assertTrue(silent.first, silent.first.startsWith("MS hattı sessiz") && "CAN ERROR" in silent.first)
+    @Test fun `anahtar cevrilmezse hs hattina bozuk istek gitmez`() {
+        val (text, net) = enterMs(Clone(honest = true, flips = false))
+        assertTrue(text, text.startsWith("Anahtar HS'de kaldı"))
+        assertEquals(Network.HS, net)
+    }
 
-        // Anahtar çevrilmemişse yanlış hızda tek istek bile gönderilmemeli.
-        val wrong = enterMs(mapOf("01" to "2010000\r"), false)
-        assertTrue(wrong.first, wrong.first.startsWith("Anahtar hâlâ HS"))
-        assertEquals(Network.HS, wrong.second)
-        assertTrue(wrong.third.takeWhile { it != "ATSP6" }.none { it.startsWith("22") })
+    @Test fun `basarisiz olursa cihaz hafizasi eski haline doner`() {
+        val c = Clone(honest = true, wired = false)
+        val (text, net) = enterMs(c)
+        assertTrue(text, text.startsWith("MS'de cevap yok") && "CAN ERROR" in text)
+        assertEquals(Network.HS, net)
+        assertTrue(c.sent.contains("ATPP2CSV81"))
+        assertEquals(mapOf("2C" to "E0", "2D" to "04"), c.memory)
+        assertEquals(mapOf("2C" to false, "2D" to false), c.on)
     }
 
     @Test fun `cikis kontrolu yalnizca bcm icin`() {
@@ -299,6 +338,7 @@ class CoreTest {
 
     @Test fun `arama hicbir cikisi calistirmaz`() {
         val spy = Spy()
+        spy.demo.switchOnMs = true
         val elm = Elm327(spy) {}.also { it.connect(); it.use(Network.MS) }
         val got = mutableListOf<Int>()
         OutputFinder(elm, {}, { null }) {}.run((0x4000..0x407F).toList(), 0, {}) { got += it.did }
@@ -327,9 +367,11 @@ class CoreTest {
     }
 
     @Test fun `isik ac kapat, sov ve kapanista birakma`() {
-        val r = Recorder()
         val spy = Spy()
-        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        val r = object : Recorder() {
+            override fun onNetworkLive(text: String) { if (text.startsWith("ŞİMDİ")) spy.demo.switchOnMs = true }
+        }
+        val s = ObdSession(tmp.root, { synchronized(r) { it.run() } }, 50, 3_000).apply { listener = r }
         s.connect(spy, true)
         fun ready() = until("hazır") { s.state == ObdSession.State.ON }
         ready(); s.switchNetwork(Network.MS)
@@ -367,7 +409,7 @@ class CoreTest {
     @Test fun `kod silme motor calisirken reddedilir`() {
         val r = Recorder()
         val spy = Spy()
-        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        val s = ObdSession(tmp.root, { synchronized(r) { it.run() } }, 50, 3_000).apply { listener = r }
         s.connect(spy, true)
         until("hazır") { s.state == ObdSession.State.ON }
         s.clearCodes()
