@@ -1,0 +1,184 @@
+package com.fiesta.obd
+
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+
+/** Komutlara verilen cevapları sırayla döner; gönderilenleri saklar. */
+private class ScriptTransport(
+    override val baudRates: List<Int> = listOf(38400),
+    val reply: (String, Int) -> String?,
+) : Transport {
+    override val name = "test"
+    val sent = mutableListOf<String>()
+    private var baud = 0
+    private var out = ""
+    override fun open() = Unit
+    override fun setBaud(baud: Int) { this.baud = baud }
+    override fun close() = Unit
+    override fun write(data: ByteArray) {
+        val c = String(data).trim(); sent += c
+        out += reply(c, baud)?.plus("\r\r>") ?: ""
+    }
+    override fun read(timeoutMs: Int): ByteArray {
+        if (out.isEmpty()) Thread.sleep(5)
+        // Baytlar parça parça gelir.
+        return out.take(3).also { out = out.drop(3) }.toByteArray()
+    }
+}
+
+class CoreTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private fun data(raw: String, service: Int) = (Elm327.parse(raw, service) as Reply.Data).messages
+
+    @Test fun `canli veri formulleri`() {
+        fun v(m: Metric, raw: String) = m.parse(data(raw, 1).first())!!
+        assertEquals(1726.0, v(Metric.RPM, "410C1AF8\r"), 0.0)
+        assertEquals(50.0, v(Metric.SPEED, "41 0D 32"), 0.0)
+        assertEquals(83.0, v(Metric.COOLANT, "41057B"), 0.0)
+        assertNull(Metric.RPM.parse(data("410D32", 1).first()))
+        assertNull(Metric.RPM.parse(data("410C1A", 1).first()))
+    }
+
+    @Test fun `uzun cevap birlestirilir ve dolgu atilir`() {
+        val m = data("014\r0:4902014E4D30\r1:44444444444444\r2:44444444444444\r", 0x09).single()
+        assertEquals(20, m.size)
+        assertTrue(Elm327.parse("014\r0:4902014E4D30\r", 0x09) is Reply.Failure)
+    }
+
+    @Test fun `ret ve hata cevaplari`() {
+        assertEquals(Reply.Negative(0x31), Elm327.parse("7F2231\r", 0x22))
+        assertEquals(Reply.Negative(0x33), Elm327.parse("7F2278\r7F2233\r", 0x22))
+        assertTrue(Elm327.parse("7F2278\r62DE0001\r", 0x22) is Reply.Data)
+        assertEquals(Reply.Failure("NO DATA"), Elm327.parse("SEARCHING...\rNO DATA\r", 0x01))
+        assertTrue(Elm327.parse("CAN ERROR", 0x01) is Reply.Failure)
+        assertTrue(Elm327.parse("", 0x01) is Reply.Failure)
+    }
+
+    @Test fun `ariza kodlari`() {
+        assertEquals(listOf("P0401", "P0380"), Dtc.parse(data("430204010380", 3).first()))
+        assertEquals(listOf("U0100"), Dtc.parse(data("4301C1000000", 3).first()))
+        assertEquals(emptyList<String>(), Dtc.parse(data("4300", 3).first()))
+        assertEquals(listOf("B1234-11 (durum 08)"), Dtc.parseUds(data("5902FF92341108", 0x19).first()))
+    }
+
+    @Test fun `yazma servisleri araca gonderilemez`() {
+        val t = ScriptTransport { _, _ -> "OK" }
+        val elm = Elm327(t) {}
+        for (s in 0..0xFF) if (s !in setOf(0x01, 0x03, 0x07, 0x19, 0x22)) {
+            assertThrows(IllegalArgumentException::class.java) { elm.request(s, 0) }
+        }
+        assertTrue(t.sent.isEmpty())
+    }
+
+    @Test fun `dogru hiz bulunur`() {
+        val t = ScriptTransport(listOf(38400, 115200)) { c, baud ->
+            when { baud != 115200 -> null; c == "ATI" -> "ELM327 v1.4b"; else -> "OK" }
+        }
+        assertEquals("ELM327 v1.4b · 115200", Elm327(t) {}.connect())
+    }
+
+    @Test fun `cevap vermeyen cihaz anlasilir hata verir`() {
+        val e = assertThrows(IOException::class.java) { Elm327(ScriptTransport { _, _ -> null }) {}.connect() }
+        assertTrue(e.message!!.contains("ELM327 cevap vermedi"))
+    }
+
+    private fun scanner(t: Transport, lines: MutableList<String>, cancelled: () -> Boolean = { false }): BcmScanner {
+        val elm = Elm327(t) {}.also { it.connect() }
+        return BcmScanner(elm, { lines += it }, cancelled) {}
+    }
+
+    @Test fun `demo hizli tarama`() {
+        val lines = mutableListOf<String>()
+        scanner(DemoTransport(0, moving = false), lines).quick()
+        assertTrue(lines.contains("Gövde (BCM): VAR"))
+        assertTrue(lines.contains("Klima (HVAC): cevap yok"))
+        assertTrue(lines.contains("DID DE00 = 12 34 56 78"))
+        assertTrue(lines.any { it.startsWith("DID DE01 = RET 33") })
+        assertTrue(lines.any { it.startsWith("DID F111 = 44 45 4D 4F") })
+    }
+
+    @Test fun `hareket halinde tarama yapilmaz`() {
+        val e = assertThrows(BcmScanner.Stopped::class.java) { scanner(DemoTransport(0, moving = true), mutableListOf()).quick() }
+        assertTrue(e.message!!.contains("hareket"))
+    }
+
+    @Test fun `tarama sasi numarasini istemez ve sadece okur`() {
+        val demo = DemoTransport(0, moving = false)
+        val sent = mutableListOf<String>()
+        val spy = object : Transport by demo {
+            override fun write(data: ByteArray) { sent += String(data).trim(); demo.write(data) }
+        }
+        scanner(spy, mutableListOf()).full(0xF000) {}
+        assertFalse(sent.contains("22F190"))
+        assertTrue(sent.contains("22F191") && sent.contains("22FFFF"))
+        assertTrue(sent.all { it.isEmpty() || it.startsWith("AT") || it.startsWith("22") || it == "010D" })
+    }
+
+    @Test fun `durdurulan ve susan tarama kaldigi yeri saklar`() {
+        var n = 0
+        var point = -1
+        assertThrows(BcmScanner.Stopped::class.java) {
+            scanner(DemoTransport(0, moving = false), mutableListOf()) { n++ >= 250 }.full(0x1000) { point = it }
+        }
+        assertEquals(0x1000 + 250, point)
+
+        val dead = ScriptTransport { c, _ -> if (c == "ATI") "ELM327 v1.5" else if (c.startsWith("AT")) "OK" else "NO DATA" }
+        assertThrows(BcmScanner.Stopped::class.java) { scanner(dead, mutableListOf()).full(0x2000) { point = it } }
+        assertEquals(0x2000, point)
+    }
+
+    private class Recorder : ObdSession.Listener {
+        @Volatile var live: Map<Metric, Double> = emptyMap()
+        @Volatile var codes = ""
+        @Volatile var scanEnd = ""
+        override fun onState(state: ObdSession.State, text: String) = Unit
+        override fun onLive(values: Map<Metric, Double>) { live = values }
+        override fun onCodes(text: String) { codes = text }
+        override fun onScan(progress: BcmScanner.Progress) = Unit
+        override fun onScanEnd(text: String) { scanEnd = text }
+    }
+
+    private fun until(what: String, check: () -> Boolean) {
+        val end = System.currentTimeMillis() + 10_000
+        while (!check()) { if (System.currentTimeMillis() > end) fail("Olmadı: $what"); Thread.sleep(5) }
+    }
+
+    @Test fun `oturum bastan sona ve yeniden baglanma`() {
+        val r = Recorder()
+        val s = ObdSession(tmp.root) { synchronized(r) { it.run() } }.apply { listener = r }
+        repeat(2) {
+            r.live = emptyMap(); r.codes = ""; r.scanEnd = ""
+            s.connect(DemoTransport(0), true)
+            until("tüm göstergeler") { r.live.size == Metric.entries.size }
+            s.readCodes()
+            until("kodlar") { "P0401" in r.codes }
+            s.scan(false)
+            until("tarama") { r.scanEnd.startsWith("Tarama bitti") }
+            s.disconnect()
+            until("kapanma") { s.state == ObdSession.State.OFF }
+        }
+        val out = File(tmp.root, "x/out.txt")
+        assertTrue(s.log.export(out))
+        assertTrue(out.readText().contains("GERÇEK ARAÇ VERİSİ DEĞİL"))
+    }
+
+    @Test fun `usb cekilince oturum kapanir`() {
+        val r = Recorder()
+        val demo = DemoTransport(0)
+        var pulled = false
+        val t = object : Transport by demo {
+            override fun write(data: ByteArray) { if (pulled) throw IOException("USB çekildi"); demo.write(data) }
+        }
+        val s = ObdSession(tmp.root) { it.run() }.apply { listener = r }
+        s.connect(t, false)
+        until("canlı veri") { r.live.isNotEmpty() }
+        pulled = true
+        until("kapanma") { s.state == ObdSession.State.OFF }
+        assertEquals("USB çekildi", s.statusText)
+    }
+}
