@@ -106,8 +106,8 @@ class CoreTest {
         val lines = mutableListOf<String>()
         scanner(DemoTransport(0, moving = false), lines).quick()
         assertTrue(lines.contains("Gövde (BCM): VAR"))
-        assertTrue(lines.contains("Klima (HVAC): cevap yok"))
-        assertTrue(lines.contains("Motor (PCM): cevap yok"))
+        assertTrue(lines.contains("Klima (HVAC): cevap yok (NO DATA)"))
+        assertTrue(lines.contains("Motor (PCM): cevap yok (NO DATA)"))
         assertTrue(lines.contains("DID DE00 = 12 34 56 78"))
         assertTrue(lines.any { it.startsWith("DID DE01 = RET 33") })
         assertTrue(lines.any { it.startsWith("DID F111 = 44 45 4D 4F") })
@@ -150,6 +150,8 @@ class CoreTest {
         override fun onState(state: ObdSession.State, text: String) = Unit
         override fun onLive(values: Map<Metric, Double>) { live = values }
         override fun onCodes(text: String) { codes = text }
+        @Volatile var net = ""
+        override fun onNetwork(title: String, text: String) { net = "$title|$text" }
         override fun onScan(progress: BcmScanner.Progress) = Unit
         override fun onScanEnd(text: String) { scanEnd = text }
         @Volatile var lit: Set<Int> = emptySet()
@@ -218,6 +220,55 @@ class CoreTest {
         val old = ScriptTransport { c, _ -> if (c == "ATI") "ELM327 v1.2" else if (c.startsWith("ATPB")) "?" else "OK" }
         val elm = Elm327(old) {}.also { it.connect() }
         assertThrows(IOException::class.java) { elm.use(Network.MS) }
+    }
+
+    /** [traffic]: hız böleni -> dinlemede görünen satırlar. BCM [bcm] ise cevap verir. */
+    private fun enterMs(traffic: Map<String, String>, bcm: Boolean): Triple<String, Network, List<String>> {
+        val sent = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val demo = DemoTransport(0)
+        var div = ""
+        var out = ""
+        val t = object : Transport by demo {
+            override fun write(data: ByteArray) {
+                val c = String(data).trim(); sent += c
+                if (c.startsWith("ATPB")) div = c.takeLast(2)
+                when {
+                    c == "ATMA" -> out += traffic[div].orEmpty()
+                    c.startsWith("22") && !bcm -> out += "CAN ERROR\r\r>"
+                    else -> demo.write(data)
+                }
+            }
+            override fun read(timeoutMs: Int) = if (out.isEmpty()) demo.read(timeoutMs) else out.toByteArray().also { out = "" }
+        }
+        val r = Recorder()
+        val s = ObdSession(tmp.newFolder()) { synchronized(r) { it.run() } }.apply { listener = r }
+        s.connect(t, false)
+        until("hazır") { s.state == ObdSession.State.ON }
+        sent.clear()
+        s.switchNetwork(Network.MS)
+        until("sonuç") { r.net.isNotEmpty() && s.state == ObdSession.State.ON }
+        val net = s.network
+        val log = sent.toList()
+        s.disconnect(); until("kapanma") { s.state == ObdSession.State.OFF }
+        return Triple(r.net, net, log)
+    }
+
+    @Test fun `ms gecisi dogru teshis koyar`() {
+        val ok = enterMs(mapOf("04" to "2F00102\r433001122\r"), true)
+        assertTrue(ok.first, ok.first.startsWith("MS hattı hazır") && "2 mesaj" in ok.first)
+        assertEquals(Network.MS, ok.second)
+
+        val alive = enterMs(mapOf("04" to "2F00102\rBUFFER FULL\r\r>"), false)
+        assertTrue(alive.first, alive.first.startsWith("MS hattı canlı"))
+
+        val silent = enterMs(emptyMap(), false)
+        assertTrue(silent.first, silent.first.startsWith("MS hattı sessiz") && "CAN ERROR" in silent.first)
+
+        // Anahtar çevrilmemişse yanlış hızda tek istek bile gönderilmemeli.
+        val wrong = enterMs(mapOf("01" to "2010000\r"), false)
+        assertTrue(wrong.first, wrong.first.startsWith("Anahtar hâlâ HS"))
+        assertEquals(Network.HS, wrong.second)
+        assertTrue(wrong.third.takeWhile { it != "ATSP6" }.none { it.startsWith("22") })
     }
 
     @Test fun `cikis kontrolu yalnizca bcm icin`() {

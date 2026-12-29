@@ -36,7 +36,7 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
     /** Doğru hızı bulur, cihazı hazırlar ve sürüm yazısını döner. */
     fun connect(cancelled: () -> Boolean = { false }): String {
         val version = open(cancelled)
-        for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATCAF1", "ATAT1", "ATST32")) at(c)
+        setup()
         use(Network.HS)
         return version
     }
@@ -80,6 +80,35 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
         return null
     }
 
+    private fun setup() {
+        for (c in listOf("ATD", "ATE0", "ATL0", "ATS0", "ATH0", "ATCAF1", "ATAT1", "ATST32")) at(c)
+    }
+
+    /** Hatta kendiliğinden akan mesajlar. */
+    data class Traffic(val count: Int, val ids: Set<String>, val problem: String?)
+
+    /**
+     * Hattı [kbps] hızında yalnızca dinler, hiçbir şey göndermez. Yanlış hızda istek göndermek hattı
+     * bozabileceği için önce bununla bakılır. Sonrasında [use] çağrılmalıdır.
+     */
+    fun listen(kbps: Int, forMs: Long): Traffic {
+        target = null
+        setup()
+        for (c in listOf("ATH1", "ATCAF0", "ATCSM1", "ATPB81%02X".format(500 / kbps), "ATSPB")) at(c)
+        transport.write("ATMA\r".toByteArray())
+        val text = StringBuilder()
+        val end = System.nanoTime() + forMs * 1_000_000
+        while (System.nanoTime() < end && '>' !in text) for (b in transport.read(200)) text.append(b.u().toChar())
+        // Herhangi bir karakter dinlemeyi bitirir.
+        if ('>' !in text) exchange("", 1500)
+        val all = lines(text.toString().replace(">", ""))
+        val frames = all.map { it.replace(" ", "") }.filter { it.length >= 5 && HEX.matches(it) }
+        val traffic = Traffic(frames.size, frames.map { it.take(3) }.toSortedSet(), all.firstOrNull { "ERROR" in it || "FULL" in it || "UNABLE" in it })
+        log("DİNLEME $kbps kbit/s: ${frames.size} mesaj, sorun: ${traffic.problem ?: "yok"}, kimlikler: ${traffic.ids.joinToString(" ")}")
+        setup()
+        return traffic
+    }
+
     /** Hattı seçer. Cihazın üzerindeki anahtarı kullanıcı çevirmelidir. */
     fun use(network: Network) {
         target = null
@@ -87,6 +116,7 @@ class Elm327(private val transport: Transport, private val log: (String) -> Unit
             Network.HS -> at("ATSP6") // 11 bit, 500 kbit/s
             Network.MS -> {
                 // Kullanıcı protokolü B: 11 bit, ISO 15765 biçimi, 500/4 = 125 kbit/s
+                at("ATPC")
                 if (!at("ATPB8104").contains("OK")) throw IOException("Bu OBD cihazı MS hattı ayarını (ATPB) desteklemiyor")
                 at("ATSPB")
             }

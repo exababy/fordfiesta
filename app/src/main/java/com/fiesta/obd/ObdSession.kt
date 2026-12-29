@@ -13,6 +13,8 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         fun onState(state: State, text: String)
         fun onLive(values: Map<Metric, Double>)
         fun onCodes(text: String)
+        /** Ağ değişiminin sonucu; kullanıcıya olduğu gibi gösterilir. */
+        fun onNetwork(title: String, text: String)
         fun onScan(progress: BcmScanner.Progress)
         fun onScanEnd(text: String)
         /** Bulunan çıkış listesi değişti. */
@@ -74,7 +76,7 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         worker.execute {
             guarded {
                 transport = t
-                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.3, ${t.name}")
+                log.start(isDemo, (if (isDemo) "*** DEMO - GERÇEK ARAÇ VERİSİ DEĞİL *** " else "") + "Fiesta OBD 0.4, ${t.name}")
                 val e = Elm327(t, log::add)
                 val version = e.connect { closing }
                 elm = e
@@ -98,14 +100,40 @@ class ObdSession(private val dir: File, private val ui: Executor) {
         log.add("--- AĞ: ${target.title} ---")
         supported = emptySet()
         values.clear()
-        try {
-            e.use(target)
-            network = target
-        } catch (x: java.io.IOException) {
+        if (target == Network.MS) enterMs(e) else {
             e.use(Network.HS)
             network = Network.HS
-            post { listener?.onScanEnd(x.message!!) }
         }
+    }
+
+    /** Önce dinler, sonra BCM'yi dener; ne bulduğunu açıkça söyler. */
+    private fun enterMs(e: Elm327) {
+        val ms = e.listen(125, LISTEN_MS)
+        val hs = if (ms.count == 0) e.listen(500, LISTEN_MS) else null
+        val found = "125 kbit/s: ${ms.count} mesaj" + (ms.problem?.let { " ($it)" } ?: "") +
+            (hs?.let { "\n500 kbit/s: ${it.count} mesaj" + (it.problem?.let { p -> " ($p)" } ?: "") } ?: "")
+        if (hs != null && hs.count > 0) {
+            e.use(Network.HS)
+            network = Network.HS
+            report("Anahtar hâlâ HS'de", "Hatta HS trafiği var. Cihazın anahtarını sonuna kadar diğer tarafa it, sonra yeniden \"Ağ\" düğmesine bas.\n\n$found")
+            return
+        }
+        e.use(Network.MS)
+        network = Network.MS
+        e.select(Modules.BCM)
+        val r = e.request(0x22, 0xF1, 0x11)
+        val answer = if (r is Reply.Failure) "BCM (726): cevap yok (${r.reason})" else "BCM (726): VAR"
+        val advice = when {
+            r !is Reply.Failure -> "BCM bulundu. Şimdi Işıklar > Işıkları bul."
+            ms.count > 0 -> "MS hattı çalışıyor ama BCM bilinen adreste değil. BCM tarama > Hızlı tarama'yı çalıştır, bütün adresleri arasın."
+            else -> "MS hattında hiç trafik yok. Kontak açık mı bak, anahtarı bir kez HS'ye bir kez MS'ye it, OBD ucunu iyice bastır ve yeniden dene."
+        }
+        report(if (r !is Reply.Failure) "MS hattı hazır" else if (ms.count > 0) "MS hattı canlı" else "MS hattı sessiz", "$advice\n\n$found\n$answer")
+    }
+
+    private fun report(title: String, text: String) {
+        log.add("$title: ${text.replace('\n', ' ')}")
+        post { listener?.onNetwork(title, text) }
     }
 
     // ---- Arıza kodları ----
@@ -417,5 +445,8 @@ class ObdSession(private val dir: File, private val ui: Executor) {
 
     private fun post(block: () -> Unit) = ui.execute(block)
 
-    private companion object { const val MANUAL_MAX_MS = 180_000L }
+    private companion object {
+        const val MANUAL_MAX_MS = 180_000L
+        const val LISTEN_MS = 2_000L
+    }
 }

@@ -295,6 +295,12 @@ class MainActivity : Activity(), ObdSession.Listener {
         if (pages[LOG].visibility == View.VISIBLE) logText.text = session.log.tail()
     }
 
+    override fun onNetwork(title: String, text: String) {
+        lightStatus.text = title
+        scanStatus.text = title
+        AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("Tamam", null).show()
+    }
+
     override fun onCodes(text: String) { codesText.text = text }
 
     override fun onScan(progress: BcmScanner.Progress) {
@@ -307,10 +313,8 @@ class MainActivity : Activity(), ObdSession.Listener {
         if (progress.total > 0) {
             scanBar.max = progress.total
             scanBar.progress = progress.done
-            val eta = progress.etaSeconds ?: 0
-            scanStatus.text = "%d / %d · %d bulgu · yaklaşık %s kaldı".format(
-                progress.done, progress.total, progress.found, if (eta >= 90) "${(eta + 30) / 60} dk" else "$eta sn",
-            )
+            val eta = progress.etaSeconds?.let { " · yaklaşık " + (if (it >= 90) "${(it + 30) / 60} dk" else "$it sn") + " kaldı" }.orEmpty()
+            scanStatus.text = "${progress.done} / ${progress.total} · ${progress.found} bulgu$eta"
             lightStatus.text = scanStatus.text
         }
     }

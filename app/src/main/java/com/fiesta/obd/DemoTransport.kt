@@ -16,13 +16,16 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
     private var header = 0x7DF
     private var pending = ""
     private var network = Network.HS
+    private var speed = ""
 
     override fun open() = Unit
     override fun setBaud(baud: Int) = Unit
     override fun close() = Unit
 
     override fun write(data: ByteArray) {
-        pending += answer(String(data, Charsets.US_ASCII).trim().uppercase()) + "\r\r>"
+        val c = String(data, Charsets.US_ASCII).trim().uppercase()
+        // Dinleme, bir sonraki karaktere kadar '>' göstermeden sürer.
+        pending += if (c == "ATMA") (if (speed == "04") "2F0 01 02 03\r433 00 10\r2F0 01 02 04\r" else "") else answer(c) + "\r\r>"
     }
 
     override fun read(timeoutMs: Int): ByteArray {
@@ -35,6 +38,7 @@ class DemoTransport(private val delayMs: Long = 25, var moving: Boolean = true) 
         c == "ATI" -> "ELM327 v1.5"
         c == "ATRV" -> "%.1fV".format(java.util.Locale.US, 14.1 + 0.2 * wave(9.0))
         c.startsWith("ATSH") -> { header = c.drop(4).toInt(16); "OK" }
+        c.startsWith("ATPB") -> { speed = c.takeLast(2); "OK" }
         c == "ATSP6" -> { network = Network.HS; "OK" }
         c == "ATSPB" -> { network = Network.MS; "OK" }
         c.startsWith("AT") -> "OK"

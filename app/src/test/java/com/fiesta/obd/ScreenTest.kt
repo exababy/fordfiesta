@@ -60,6 +60,8 @@ class ScreenTest {
         val ok = android.content.DialogInterface.BUTTON_POSITIVE
         ready(); a.click("Ağ: HS"); dialog(ok)
         a.until("MS") { a.session.network == Network.MS }; ready()
+        a.until("sonuç penceresi") { org.robolectric.shadows.ShadowDialog.getShownDialogs().size >= 2 }
+        dialog(ok)
         a.click("Işıklar")
         a.shot("$prefix-5-isik-bos")
         a.click("Işıkları bul"); dialog(ok)

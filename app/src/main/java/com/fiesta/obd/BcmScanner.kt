@@ -21,13 +21,14 @@ class BcmScanner(
             if (cancelled()) throw Stopped("Durduruldu")
             elm.select(m)
             // Ret cevabı da modülün orada olduğunu gösterir.
-            val present = elm.request(0x22, 0xF1, 0x11) !is Reply.Failure
-            say("${m.name}: ${if (present) "VAR" else "cevap yok"}")
+            val r = elm.request(0x22, 0xF1, 0x11)
+            say("${m.name}: ${if (r is Reply.Failure) "cevap yok (${r.reason})" else "VAR"}")
         }
         elm.select(Modules.BCM)
         if (elm.request(0x22, 0xF1, 0x11) is Reply.Failure) {
+            val before = found
             searchAddresses()
-            throw Stopped("BCM bu hatta yok. Üstteki \"Ağ\" düğmesiyle diğer hatta geçip yeniden tara.")
+            throw Stopped("BCM bilinen adreste (726) cevap vermedi. Bu hatta ${found - before} adres cevap verdi, liste aşağıda.")
         }
         when (val r = elm.request(0x19, 0x02, 0xFF)) {
             is Reply.Data -> r.messages.flatMap(Dtc::parseUds).let { codes ->
