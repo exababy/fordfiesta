@@ -41,7 +41,10 @@ object Dtc {
     /** 19 02 cevabı: 59 02 maske, ardından 3 bayt kod + 1 bayt durum. Hiç oluşmamış kodlar atılır. */
     fun parseUds(message: ByteArray): List<String> =
         message.drop(3).chunked(4).filter { it.size == 4 && it[3].u() and 0x0D != 0 }
-            .map { "%s-%02X (durum %02X)".format(code(it[0].u(), it[1].u()), it[2].u(), it[3].u()) }
+            .map {
+                val now = if (it[3].u() and 0x01 != 0) "şu an aktif" else "geçmişte kalmış"
+                "%s-%02X (%s, durum %02X)".format(code(it[0].u(), it[1].u()), it[2].u(), now, it[3].u())
+            }
 
     private fun code(a: Int, b: Int) = "%c%X%X%02X".format("PCBU"[a shr 6], (a shr 4) and 3, a and 0xF, b)
 
@@ -68,6 +71,12 @@ object Dtc {
         "P0563" to "Sistem voltajı yüksek",
         "P2002" to "Partikül filtresi verimi eşiğin altında",
         "P2263" to "Turbo basınç performansı",
+        "U0100" to "Motor beyniyle (PCM) iletişim kaybı",
+        "U0121" to "ABS modülüyle iletişim kaybı",
+        "U0140" to "Gövde modülüyle (BCM) iletişim kaybı",
+        "U0155" to "Gösterge paneliyle iletişim kaybı",
+        "U0257" to "Ön ekran/kumanda modülüyle iletişim kaybı (orijinal ekran söküldüyse beklenir)",
+        "U0401" to "Motor beyninden geçersiz veri alınmış",
     )
 }
 

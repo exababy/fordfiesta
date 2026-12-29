@@ -63,7 +63,8 @@ class CoreTest {
         assertEquals(listOf("P0401", "P0380"), Dtc.parse(data("430204010380", 3).first()))
         assertEquals(listOf("U0100"), Dtc.parse(data("4301C1000000", 3).first()))
         assertEquals(emptyList<String>(), Dtc.parse(data("4300", 3).first()))
-        assertEquals(listOf("B1234-11 (durum 08)"), Dtc.parseUds(data("5902FF92341108", 0x19).first()))
+        assertEquals(listOf("U0401-68 (geçmişte kalmış, durum 28)"), Dtc.parseUds(data("5902FFC4016828", 0x19).first()))
+        assertEquals(listOf("B1234-11 (geçmişte kalmış, durum 08)"), Dtc.parseUds(data("5902FF92341108", 0x19).first()))
     }
 
     @Test fun `yazma servisleri araca gonderilemez`() {
